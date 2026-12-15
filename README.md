@@ -33,7 +33,8 @@ command buffers, host replays them through MoltenVK/Metal
 
 ## Gates (kill criteria included)
 
-- **Gate 1 (v0.1.1; v0.1 failed on device: MAP_JIT EPERM under TXM)** — static musl hello + compute loop,
+- **Gate 1 (v0.1.2; v0.1 failed on device: MAP_JIT EPERM under TXM;
+  v0.1.1 acquired the TXM region then segfaulted)** — static musl hello + compute loop,
   svc-patched, JIT-mapped, measured vs the identical compute compiled
   into the app, median of 3, same session. Pass: guest within ~15% of
   native on compute, clean exit, checksums match. Kill/pause: JIT
@@ -46,6 +47,17 @@ command buffers, host replays them through MoltenVK/Metal
   it is weakest. Only after Gate 3 does "Fedora userspace" mean
   anything, and only then compare against LinuxRunner with JIT on the
   same workload. If LinuxPad cannot beat it clearly, use LinuxRunner.
+
+v0.1.1 device failure, root-caused: the guest was built `-static`
+(ET_EXEC, non-PIE). Its GOT held absolute VAs (main at 0x2112b4); the
+loader maps the image at an arbitrary RX base, so the first GOT-loaded
+function pointer jumped to the unrelocated VA and segfaulted outside
+the region — and the fault reporter only recorded traps inside the
+region, printing pc=0x0. v0.1.2: guest rebuilt `-static-pie` (ET_DYN,
+musl rcrt1 self-relocates; loader refuses ET_EXEC plainly), trampoline
+literals 8-aligned, a hand-written asm smoke guest (write+exit via the
+shim) runs before musl, and every trap records pc/lr/sp/fault/instr
+plus region/entry/last-syscall breadcrumbs on screen.
 
 ## What Gate 1 does not prove
 
@@ -77,7 +89,7 @@ unknown syscalls return `-ENOSYS` and are logged, never faked;
 
 GitHub Actions (`macos-26`, standard free runner) builds an unsigned IPA:
 host tests → guest ELF verification → arm64 app build → ad-hoc sign with
-entitlements → `LinuxPad v0.1.1.ipa` artifact. Sideload it, tap **Request JIT
+entitlements → `LinuxPad v0.1.2.ipa` artifact. Sideload it, tap **Request JIT
 from StikDebug** (approve there) or launch it from StikDebug's JIT tab
 with universal.js, confirm CS_DEBUGGED in the diagnostics, then tap
 **Run Gate 1 test**.

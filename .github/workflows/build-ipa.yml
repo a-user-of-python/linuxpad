@@ -21,7 +21,8 @@ jobs:
         run: |
           file guest/guest.elf
           file guest/guest.elf | grep -q "ARM aarch64"
-          file guest/guest.elf | grep -q "statically linked"
+          file guest/guest.elf | grep -q "static-pie linked"
+          file guest/guest.elf | grep -q "pie executable"
           if otool -tv guest/guest.elf 2>/dev/null | grep -qw x18; then
             echo "guest uses x18 - must be built -ffixed-x18"; exit 1
           fi
@@ -69,11 +70,11 @@ jobs:
           echo "entitlements embedded: OK"
           mkdir -p build/Payload
           cp -R build/LinuxPad.app build/Payload/
-          cd build && zip -qry "LinuxPad v0.1.1.ipa" Payload
-          ls -lh "LinuxPad v0.1.1.ipa"
-          unzip -l "LinuxPad v0.1.1.ipa"
+          cd build && zip -qry "LinuxPad v0.1.2.ipa" Payload
+          ls -lh "LinuxPad v0.1.2.ipa"
+          unzip -l "LinuxPad v0.1.2.ipa"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LinuxPad-v0.1.1-unsigned
-          path: build/LinuxPad v0.1.1.ipa
+          name: LinuxPad-v0.1.2-unsigned
+          path: build/LinuxPad v0.1.2.ipa

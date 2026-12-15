@@ -34,6 +34,8 @@ typedef struct {
     double seconds;         /* wall time of guest run */
     char error[384];        /* plain-language failure, empty on success */
     char method[96];        /* how executable memory was obtained */
+    char smoke[256];        /* hand-written asm smoke guest result */
+    char breadcrumbs[1024]; /* region/entry/last-syscall/fault state */
     char *output;           /* captured guest stdout+stderr (malloc'd) */
     char *syscall_log;      /* one line per shimmed syscall (malloc'd) */
 } lp_result;
@@ -60,6 +62,18 @@ int lp_scan_svc(const uint32_t *buf, size_t len, uint64_t base_va,
 /* Encode an unconditional branch from `from` to `to` (both guest VAs).
  * Returns 0 if out of +-128MB range. */
 uint32_t lp_encode_b(uint64_t from, uint64_t to);
+/* Build one svc trampoline at stub (32 bytes): ldr x17,ret; ldr x16,shim;
+ * br x16; nop; .quad ret; .quad shim. Literals are 8-aligned (v0.1.1 put
+ * them at +12/+20, unaligned). Returns bytes used (32). Host-testable. */
+#define LP_TRAMP_SZ 32u
+int lp_build_trampoline(unsigned char *stub, uint64_t ret_addr,
+                        uint64_t shim_addr);
+/* Build the hand-written asm smoke guest at dst (executed at rx_base):
+ * write(1,"smoke-ok\n",9) via the shim entry, then exit_group(42) via
+ * the shim. Separates loader/entry/shim bugs from musl startup bugs.
+ * Returns bytes used. Host-testable (encoding only). */
+size_t lp_build_smoke(unsigned char *dst, uint64_t rx_base,
+                      uint64_t shim_addr);
 /* Syscall shim dispatch (also called from asm trampoline entry).
  * a0..a5 = Linux args, nr = x8. Returns Linux-style result/-errno. */
 long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr);

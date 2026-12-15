@@ -68,6 +68,15 @@ static volatile sig_atomic_t g_guest_active;
 static volatile sig_atomic_t g_guest_signal;
 static uintptr_t g_heap_base, g_heap_end, g_brk;
 static int g_exit_code;
+/* Breadcrumbs: where the guest was loaded/entered, last syscall seen,
+ * and the last fault (recorded for EVERY guest trap, not only faults
+ * inside the RX region — v0.1.1 printed pc=0x0 because a trap outside
+ * the region left the fault fields at their zero defaults). */
+static uintptr_t g_crumb_region, g_crumb_bias, g_crumb_lo, g_crumb_entry;
+static volatile long g_last_syscall_nr;
+static volatile long g_syscall_count;
+static uintptr_t g_last_fault_lr, g_last_fault_sp;
+static char g_smoke_result[256];
 
 uint64_t lp_native_bench(void) { return lp_bench_run(); }
 
@@ -373,6 +382,8 @@ static const char *sys_name(long nr) {
 
 long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     (void)a3; (void)a4; (void)a5;
+    g_last_syscall_nr = nr;
+    g_syscall_count++;
     long ret;
     switch (nr) {
     case SYS_write:
@@ -490,6 +501,56 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     return ret;
 }
 
+
+/* ---------- trampoline / smoke-guest builders (host-testable) ---------- */
+int lp_build_trampoline(unsigned char *stub, uint64_t ret_addr,
+                        uint64_t shim_addr) {
+    uint32_t *sw = (uint32_t *)stub;
+    sw[0] = 0x58000091u; /* ldr x17, [pc, #16] -> ret_addr at +16 */
+    sw[1] = 0x580000b0u; /* ldr x16, [pc, #20] -> shim_addr at +24 */
+    sw[2] = 0xd61f0200u; /* br x16 */
+    sw[3] = 0xd503201fu; /* nop (pad so literals are 8-aligned) */
+    memcpy(stub + 16, &ret_addr, 8);
+    memcpy(stub + 24, &shim_addr, 8);
+    return (int)LP_TRAMP_SZ;
+}
+
+/* Smoke guest (hand asm, encodings verified with clang/llvm-objdump):
+ *   mov x0,#1; adr x1,msg; mov x2,#9; mov x8,#64 (write)
+ *   ldr x17,ret1; ldr x16,shim; br x16        ; shim returns to ret1
+ *   mov x0,#42; mov x8,#94 (exit_group)
+ *   ldr x17,ret2; ldr x16,shim; br x16        ; shim longjmps out
+ *   b .                                        ; never reached
+ *   nop; msg: "smoke-ok\n"; nop; ret1/shim/ret2 quads (8-aligned) */
+size_t lp_build_smoke(unsigned char *dst, uint64_t rx_base,
+                      uint64_t shim_addr) {
+    static const uint32_t code[] = {
+        0xd2800020u, /* mov x0, #1 */
+        0x100001a1u, /* adr x1, msg (+0x38) */
+        0xd2800122u, /* mov x2, #9 */
+        0xd2800808u, /* mov x8, #64 */
+        0x580001d1u, /* ldr x17, ret1 (+0x48) */
+        0x580001f0u, /* ldr x16, shim (+0x50) */
+        0xd61f0200u, /* br x16 */
+        0xd2800540u, /* mov x0, #42 */
+        0xd2800bc8u, /* mov x8, #94 */
+        0x580001b1u, /* ldr x17, ret2 (+0x58) */
+        0x58000150u, /* ldr x16, shim (+0x50) */
+        0xd61f0200u, /* br x16 */
+        0x14000000u, /* b . */
+        0xd503201fu, /* nop */
+    };
+    memcpy(dst, code, sizeof code);              /* 0x00..0x37 */
+    memcpy(dst + 0x38, "smoke-ok\n", 9);         /* msg */
+    uint32_t nop = 0xd503201fu;
+    memcpy(dst + 0x44, &nop, 4);
+    uint64_t ret1 = rx_base + 0x1c, ret2 = rx_base + 0x30;
+    memcpy(dst + 0x48, &ret1, 8);
+    memcpy(dst + 0x50, &shim_addr, 8);
+    memcpy(dst + 0x58, &ret2, 8);
+    return 0x60;
+}
+
 /* ---------- ELF loading ---------- */
 typedef struct {
     uint32_t p_type, p_flags;
@@ -513,6 +574,20 @@ static void guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
         return;
     }
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
+    /* Record breadcrumbs for every guest trap first, wherever it hit. */
+    if (info) g_last_fault_addr = (uintptr_t)info->si_addr;
+    {
+        ucontext_t *uc0 = (ucontext_t *)uctx;
+        if (uc0) {
+            g_last_fault_pc = (uintptr_t)uc0->uc_mcontext->__ss.__pc;
+            g_last_fault_lr = (uintptr_t)uc0->uc_mcontext->__ss.__lr;
+            g_last_fault_sp = (uintptr_t)uc0->uc_mcontext->__ss.__sp;
+            if (g_rx && g_last_fault_pc >= (uintptr_t)g_rx &&
+                g_last_fault_pc + 4 <= (uintptr_t)g_rx + g_region_sz)
+                memcpy(&g_last_fault_instr,
+                       g_rw + (g_last_fault_pc - (uintptr_t)g_rx), 4);
+        }
+    }
     if ((sig == SIGSEGV || sig == SIGBUS) && info && g_rx) {
         uintptr_t addr = (uintptr_t)info->si_addr;
         if (addr >= (uintptr_t)g_rx && addr < (uintptr_t)g_rx + g_region_sz) {
@@ -577,7 +652,7 @@ extern void lp_enter_guest(void *entry, void *stack_top);
 #define PAGE_SZ 16384u
 #define HEAP_SZ (16u << 20)
 #define STACK_SZ (8u << 20)
-#define TRAMP_SZ 48u
+#define TRAMP_SZ LP_TRAMP_SZ
 
 /* ---------- executable region acquisition ---------- */
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
@@ -709,6 +784,11 @@ lp_result lp_run_guest(const char *elf_path) {
     memset(&r, 0, sizeof r);
     g_out = (sbuf){0}; g_log = (sbuf){0};
     g_exit_code = 0; g_guest_signal = 0;
+    g_crumb_region = g_crumb_bias = g_crumb_lo = g_crumb_entry = 0;
+    g_last_syscall_nr = -1; g_syscall_count = 0;
+    g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
+    g_last_fault_addr = 0; g_last_fault_instr = 0;
+    snprintf(g_smoke_result, sizeof g_smoke_result, "smoke: not run");
 
     FILE *f = fopen(elf_path, "rb");
     if (!f) { snprintf(r.error, sizeof r.error, "cannot open guest ELF: %s", strerror(errno)); goto done; }
@@ -731,7 +811,21 @@ lp_result lp_run_guest(const char *elf_path) {
     uint16_t e_type = rd16(elf + 16), e_machine = rd16(elf + 18);
     uint64_t e_entry = rd64(elf + 24), e_phoff = rd64(elf + 32);
     uint16_t e_phentsize = rd16(elf + 54), e_phnum = rd16(elf + 56);
-    if (e_machine != 183 /* EM_AARCH64 */ || (e_type != 2 && e_type != 3)) {
+    if (e_type == 2 /* ET_EXEC */) {
+        /* v0.1.1 root cause: a non-PIE guest's GOT/.data.rel.ro hold
+         * absolute VAs (e.g. main at 0x2112b4). The loader maps the
+         * image at an arbitrary RX base (bias), adrp/adr still work
+         * (pc-relative), but the first GOT-loaded function pointer
+         * jumps to the unrelocated VA and segfaults outside the
+         * region. Guests must be PIE (ET_DYN) so they self-relocate
+         * (musl static-pie rcrt1) or be relocated by the loader. */
+        free(elf);
+        snprintf(r.error, sizeof r.error,
+                 "guest is ET_EXEC (non-PIE): its absolute pointers cannot "
+                 "run at a loader-chosen base. Rebuild guest as static-pie.");
+        goto done;
+    }
+    if (e_machine != 183 /* EM_AARCH64 */ || e_type != 3) {
         free(elf);
         snprintf(r.error, sizeof r.error, "guest is not an aarch64 executable (type=%u machine=%u)", e_type, e_machine);
         goto done;
@@ -761,7 +855,7 @@ lp_result lp_run_guest(const char *elf_path) {
     }
     r.svc_sites = svc_total;
     size_t tramp_sz = ((size_t)svc_total * TRAMP_SZ + PAGE_SZ - 1) & ~(size_t)(PAGE_SZ - 1);
-    size_t region_sz = image_sz + tramp_sz;
+    size_t region_sz = image_sz + tramp_sz + PAGE_SZ; /* + smoke page */
 
     if (lp_acquire_region(region_sz, r.error, sizeof r.error) != 0) {
         free(elf);
@@ -772,12 +866,102 @@ lp_result lp_run_guest(const char *elf_path) {
      * through the writable alias (rw_bias). Same pages on TXM path. */
     uintptr_t bias = (uintptr_t)g_rx - (uintptr_t)lo;
     uintptr_t rw_bias = (uintptr_t)g_rw - (uintptr_t)lo;
+    g_crumb_region = (uintptr_t)g_rx;
+    g_crumb_bias = bias;
+    g_crumb_lo = (uintptr_t)lo;
+    g_crumb_entry = (uintptr_t)(e_entry + bias);
+
+    /* Smoke guest first, in the extra page after the trampolines:
+     * proves entry jump + RX execution + shim entry/return before musl
+     * startup gets a chance to confuse the diagnosis. */
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+    {
+        size_t smoke_off = image_sz + tramp_sz;
+        unsigned char *smoke_rw = g_rw + smoke_off;
+        uint64_t smoke_rx = (uint64_t)(uintptr_t)(g_rx + smoke_off);
+#ifdef __APPLE__
+        if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(0);
+        if (g_method == LP_M_MPROTECT)
+            mprotect(g_rx, g_region_sz, PROT_READ | PROT_WRITE);
+#endif
+        memset(smoke_rw, 0, PAGE_SZ);
+        lp_build_smoke(smoke_rw, smoke_rx,
+                       (uint64_t)(uintptr_t)&lp_shim_entry);
+#ifdef __APPLE__
+        if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(1);
+        if (g_method == LP_M_MPROTECT)
+            mprotect(g_rx, g_region_sz, PROT_READ | PROT_EXEC);
+        sys_icache_invalidate(g_rx + smoke_off, PAGE_SZ);
+#endif
+        unsigned char *sstack = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        struct sigaction ssa, sold_ill, sold_segv, sold_bus;
+        memset(&ssa, 0, sizeof ssa);
+        ssa.sa_sigaction = guest_signal_handler;
+        ssa.sa_flags = SA_SIGINFO;
+        sigemptyset(&ssa.sa_mask);
+        sigaction(SIGILL, &ssa, &sold_ill);
+        sigaction(SIGSEGV, &ssa, &sold_segv);
+        sigaction(SIGBUS, &ssa, &sold_bus);
+        g_emulated_faults = 0;
+        g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
+        g_last_fault_addr = 0; g_last_fault_instr = 0;
+        int sjump = sigsetjmp(g_exit_jmp, 1);
+        if (sjump == 0) {
+            g_guest_active = 1;
+            lp_enter_guest((void *)(uintptr_t)smoke_rx,
+                           sstack + 65536);
+            g_guest_active = 0;
+            snprintf(g_smoke_result, sizeof g_smoke_result,
+                     "smoke: FAIL returned without exit (entry=0x%lx)",
+                     (unsigned long)smoke_rx);
+        } else if (sjump == 2 && g_exit_code == 42 &&
+                   g_out.buf && strstr(g_out.buf, "smoke-ok")) {
+            snprintf(g_smoke_result, sizeof g_smoke_result,
+                     "smoke: PASS (write+exit via shim, entry=0x%lx)",
+                     (unsigned long)smoke_rx);
+        } else if (sjump == 2) {
+            snprintf(g_smoke_result, sizeof g_smoke_result,
+                     "smoke: FAIL exit=%d output=\"%s\"",
+                     g_exit_code, g_out.buf ? g_out.buf : "");
+        } else {
+            snprintf(g_smoke_result, sizeof g_smoke_result,
+                     "smoke: FAIL signal %d pc=0x%lx lr=0x%lx sp=0x%lx "
+                     "fault=0x%lx instr=0x%08x",
+                     (int)g_guest_signal,
+                     (unsigned long)g_last_fault_pc,
+                     (unsigned long)g_last_fault_lr,
+                     (unsigned long)g_last_fault_sp,
+                     (unsigned long)g_last_fault_addr, g_last_fault_instr);
+        }
+        g_guest_active = 0;
+        sigaction(SIGILL, &sold_ill, NULL);
+        sigaction(SIGSEGV, &sold_segv, NULL);
+        sigaction(SIGBUS, &sold_bus, NULL);
+        if (sstack != MAP_FAILED) munmap(sstack, 65536);
+        /* Smoke output/log/syscall counts must not pollute the guest's. */
+        free(g_out.buf); free(g_log.buf);
+        g_out = (sbuf){0}; g_log = (sbuf){0};
+        g_exit_code = 0; g_guest_signal = 0;
+        g_last_syscall_nr = -1; g_syscall_count = 0;
+        if (strncmp(g_smoke_result, "smoke: PASS", 11) != 0) {
+            snprintf(r.error, sizeof r.error,
+                     "smoke guest failed, musl guest not attempted: %s",
+                     g_smoke_result);
+            free(elf);
+            goto done;
+        }
+    }
+#else
+    snprintf(g_smoke_result, sizeof g_smoke_result,
+             "smoke: not run (host build)");
+#endif
 #ifdef __APPLE__
     if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(0); /* writable */
     if (g_method == LP_M_MPROTECT)
         mprotect(g_rx, g_region_sz, PROT_READ | PROT_WRITE);
 #endif
-    memset(g_rw, 0, region_sz);
+    memset(g_rw, 0, image_sz + tramp_sz); /* keep smoke page intact */
 
     for (int i = 0; i < e_phnum; i++) {
         const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
@@ -818,18 +1002,12 @@ lp_result lp_run_guest(const char *elf_path) {
             if (text[j / 4] != LP_SVC_ENCODING) continue;
             uint64_t site = va + bias + j;
             unsigned char *stub = tramp + (size_t)tramp_idx * TRAMP_SZ;
-            uint32_t *sw = (uint32_t *)stub;
-            sw[0] = 0x58000071u; /* ldr x17, [pc, #12] -> ret_addr literal */
-            sw[1] = 0x58000090u; /* ldr x16, [pc, #16] -> shim_entry literal */
-            sw[2] = 0xd61f0200u; /* br x16 */
             uint64_t ret_addr = site + 4;
             uint64_t entry_addr = 0;
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
             entry_addr = (uint64_t)(uintptr_t)&lp_shim_entry;
 #endif
-            memcpy(stub + 12, &ret_addr, 8);
-            memcpy(stub + 20, &entry_addr, 8);
-            memset(stub + 28, 0, TRAMP_SZ - 28);
+            lp_build_trampoline(stub, ret_addr, entry_addr);
             uint64_t stub_rx = (uint64_t)(uintptr_t)(g_rx + image_sz) +
                                (uint64_t)tramp_idx * TRAMP_SZ;
             uint32_t b = lp_encode_b(site, stub_rx);
@@ -837,6 +1015,11 @@ lp_result lp_run_guest(const char *elf_path) {
             text[j / 4] = b;
             tramp_idx++;
         }
+    }
+    uint64_t phdr_va_capture = lo + e_phoff;
+    for (int i = 0; i < e_phnum; i++) {
+        const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
+        if (rd32(ph) == 6 /* PT_PHDR */) phdr_va_capture = rd64(ph + 16);
     }
     free(elf);
     if (!patch_ok) {
@@ -868,8 +1051,10 @@ lp_result lp_run_guest(const char *elf_path) {
     words[w++] = name_addr;            /* argv[0] */
     words[w++] = 0;                    /* argv end */
     words[w++] = 0;                    /* envp end */
-    /* AT_PHDR: phdrs are inside first PT_LOAD at e_phoff from image lo. */
-    words[w++] = 3;  words[w++] = (uint64_t)(lo + bias + e_phoff); /* AT_PHDR */
+    /* AT_PHDR from the PT_PHDR segment when present (static-pie musl
+     * rcrt1 self-relocates from _DYNAMIC, __init_tls scans phdrs). */
+    words[w++] = 3;  words[w++] = phdr_va_capture + bias;          /* AT_PHDR */
+    words[w++] = 7;  words[w++] = bias;                            /* AT_BASE */
     words[w++] = 4;  words[w++] = e_phentsize;                     /* AT_PHENT */
     words[w++] = 5;  words[w++] = e_phnum;                         /* AT_PHNUM */
     words[w++] = 6;  words[w++] = PAGE_SZ;                         /* AT_PAGESZ */
@@ -921,12 +1106,21 @@ lp_result lp_run_guest(const char *elf_path) {
     } else {
         snprintf(r.error, sizeof r.error,
                  "guest trapped with signal %d (%s) at pc=0x%lx "
-                 "instr=0x%08x fault_addr=0x%lx after %d emulated faults. "
+                 "lr=0x%lx sp=0x%lx instr=0x%08x fault_addr=0x%lx "
+                 "after %d emulated faults, %ld syscalls "
+                 "(last: %s/%ld). Entry was 0x%lx, region 0x%lx. "
                  "Possible causes: TPIDR_EL0 access refused, unsupported "
                  "load/store form, bad guest pointer, or unpatched svc.",
                  (int)g_guest_signal, strsignal((int)g_guest_signal),
-                 (unsigned long)g_last_fault_pc, g_last_fault_instr,
-                 (unsigned long)g_last_fault_addr, (int)g_emulated_faults);
+                 (unsigned long)g_last_fault_pc,
+                 (unsigned long)g_last_fault_lr,
+                 (unsigned long)g_last_fault_sp, g_last_fault_instr,
+                 (unsigned long)g_last_fault_addr, (int)g_emulated_faults,
+                 (long)g_syscall_count,
+                 g_last_syscall_nr >= 0 ? sys_name(g_last_syscall_nr) : "none",
+                 (long)g_last_syscall_nr,
+                 (unsigned long)g_crumb_entry,
+                 (unsigned long)g_crumb_region);
     }
     g_guest_active = 0;
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -943,6 +1137,22 @@ lp_result lp_run_guest(const char *elf_path) {
     /* Executable region is cached for reuse; do not munmap. */
     r.emulated_faults = (int)g_emulated_faults;
 done:
+    snprintf(r.smoke, sizeof r.smoke, "%s", g_smoke_result);
+    snprintf(r.breadcrumbs, sizeof r.breadcrumbs,
+             "region=0x%lx size=%zu bias=0x%lx image_lo=0x%lx "
+             "entry=0x%lx svc_sites=%d syscalls=%ld last_syscall=%s/%ld "
+             "emulated_faults=%d fault_pc=0x%lx fault_lr=0x%lx "
+             "fault_sp=0x%lx fault_addr=0x%lx fault_instr=0x%08x",
+             (unsigned long)g_crumb_region, g_region_sz,
+             (unsigned long)g_crumb_bias, (unsigned long)g_crumb_lo,
+             (unsigned long)g_crumb_entry, r.svc_sites,
+             (long)g_syscall_count,
+             g_last_syscall_nr >= 0 ? sys_name(g_last_syscall_nr) : "none",
+             (long)g_last_syscall_nr, (int)g_emulated_faults,
+             (unsigned long)g_last_fault_pc,
+             (unsigned long)g_last_fault_lr,
+             (unsigned long)g_last_fault_sp,
+             (unsigned long)g_last_fault_addr, g_last_fault_instr);
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
     return r;

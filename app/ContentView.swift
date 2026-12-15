@@ -16,6 +16,8 @@ struct RunOutcome {
     var syscallLog: String = ""
     var error: String = ""
     var method: String = ""
+    var smoke: String = ""
+    var breadcrumbs: String = ""
     var emulatedFaults: Int = 0
 }
 
@@ -98,6 +100,8 @@ struct ContentView: View {
                     } else {
                         resultsView(o)
                     }
+                    section("Smoke guest", o.smoke)
+                    section("Breadcrumbs", o.breadcrumbs)
                     section("Guest output", o.output)
                     section("Syscalls shimmed (\(o.svcSites) svc sites patched)", o.syscallLog)
                 } else {
@@ -171,6 +175,12 @@ struct ContentView: View {
                 o.svcSites = Int(r.svc_sites)
                 o.emulatedFaults = Int(r.emulated_faults)
                 o.method = withUnsafeBytes(of: &r.method) { raw in
+                    String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                o.smoke = withUnsafeBytes(of: &r.smoke) { raw in
+                    String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                o.breadcrumbs = withUnsafeBytes(of: &r.breadcrumbs) { raw in
                     String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
                 }
                 o.output = String(cString: r.output)

@@ -58,6 +58,8 @@ int main(int argc, char **argv) {
             CHECK(memcmp(elf, "\x7f""ELF", 4) == 0 && elf[4] == 2, "guest ELF64");
             uint16_t machine; memcpy(&machine, elf + 18, 2);
             CHECK(machine == 183, "guest machine is aarch64");
+            uint16_t etype; memcpy(&etype, elf + 16, 2);
+            CHECK(etype == 3, "guest is ET_DYN/PIE (ET_EXEC segfaulted on device in v0.1.1)");
             uint64_t phoff; memcpy(&phoff, elf + 32, 8);
             uint16_t phentsize, phnum;
             memcpy(&phentsize, elf + 54, 2); memcpy(&phnum, elf + 56, 2);
@@ -140,6 +142,44 @@ int main(int argc, char **argv) {
         CHECK(strstr(diag, "csops status:") != NULL &&
               strstr(diag, "CS_DEBUGGED:") != NULL,
               "jit diagnostics renders csops + CS_DEBUGGED");
+    }
+
+    /* Trampoline builder: aligned literals, correct encodings. */
+    {
+        unsigned char stub[LP_TRAMP_SZ];
+        int used = lp_build_trampoline(stub, 0x1122334455667788ull,
+                                       0x99aabbccddeeff00ull);
+        uint32_t w0, w1, w2;
+        memcpy(&w0, stub, 4); memcpy(&w1, stub + 4, 4); memcpy(&w2, stub + 8, 4);
+        uint64_t lit_ret, lit_shim;
+        memcpy(&lit_ret, stub + 16, 8); memcpy(&lit_shim, stub + 24, 8);
+        CHECK(used == 32 && w0 == 0x58000091u && w1 == 0x580000b0u &&
+              w2 == 0xd61f0200u, "trampoline encodings (ldr/ldr/br)");
+        CHECK(lit_ret == 0x1122334455667788ull &&
+              lit_shim == 0x99aabbccddeeff00ull,
+              "trampoline literals at 8-aligned +16/+24");
+    }
+    /* Smoke builder: encodings + literal targets + message. */
+    {
+        unsigned char smoke[256];
+        memset(smoke, 0, sizeof smoke);
+        size_t used = lp_build_smoke(smoke, 0x100000000ull, 0x200000000ull);
+        uint32_t first, svc_free = 1;
+        memcpy(&first, smoke, 4);
+        for (size_t i = 0; i + 4 <= 0x38; i += 4) {
+            uint32_t w; memcpy(&w, smoke + i, 4);
+            if (w == LP_SVC_ENCODING) svc_free = 0;
+        }
+        uint64_t ret1, shim, ret2;
+        memcpy(&ret1, smoke + 0x48, 8);
+        memcpy(&shim, smoke + 0x50, 8);
+        memcpy(&ret2, smoke + 0x58, 8);
+        CHECK(used == 0x60 && first == 0xd2800020u && svc_free,
+              "smoke guest encodings, no svc (shim via literal)");
+        CHECK(ret1 == 0x10000001cull && ret2 == 0x100000030ull &&
+              shim == 0x200000000ull &&
+              memcmp(smoke + 0x38, "smoke-ok\n", 9) == 0,
+              "smoke literals point at ret1/ret2/shim, message present");
     }
 
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
