@@ -80,6 +80,68 @@ int main(int argc, char **argv) {
             free(elf);
         }
     }
+
+    /* Fault-emulation decoder: fake RX region backed by a RW buffer at a
+     * different address (alias_delta), like the TXM split mapping. */
+    {
+        static unsigned char backing[4096];
+        uint64_t rx = 0x100000000ull;
+        int64_t delta = (int64_t)((uintptr_t)backing - (uintptr_t)rx);
+        lp_regs r; memset(&r, 0, sizeof r);
+        r.pc = rx + 0x100;
+        /* str x1, [x2, #16] : size=3,opc=0,imm12=2 (16/8),Rn=2,Rt=1 */
+        r.x[1] = 0x1122334455667788ull; r.x[2] = rx + 0x200;
+        uint32_t strx = 0xf9000000u | (2u << 10) | (2u << 5) | 1u;
+        CHECK(lp_emulate_fault(strx, &r, rx, sizeof backing, delta) == 1,
+              "emulate str x1,[x2,#16]");
+        uint64_t stored; memcpy(&stored, backing + 0x210, 8);
+        CHECK(stored == 0x1122334455667788ull, "str wrote through alias");
+        /* ldr x3, [x2, #16] */
+        uint32_t ldrx = 0xf9400000u | (2u << 10) | (2u << 5) | 3u;
+        r.x[3] = 0;
+        CHECK(lp_emulate_fault(ldrx, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[3] == 0x1122334455667788ull, "emulate ldr x3,[x2,#16]");
+        /* strb w4, [x2, #0x20]; ldrb w5, [x2, #0x20] */
+        r.x[4] = 0xab;
+        uint32_t strb = 0x39000000u | (0x20u << 10) | (2u << 5) | 4u;
+        uint32_t ldrb = 0x39400000u | (0x20u << 10) | (2u << 5) | 5u;
+        CHECK(lp_emulate_fault(strb, &r, rx, sizeof backing, delta) == 1 &&
+              lp_emulate_fault(ldrb, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[5] == 0xab, "emulate strb/ldrb");
+        /* stur x6, [x2, #-8] (unscaled, idx=00) */
+        r.x[6] = 0xdeadbeefull;
+        uint32_t stur = 0xf8000000u | ((uint32_t)(-8 & 0x1ff) << 12) | (2u << 5) | 6u;
+        CHECK(lp_emulate_fault(stur, &r, rx, sizeof backing, delta) == 1,
+              "emulate stur x6,[x2,#-8]");
+        memcpy(&stored, backing + 0x1f8, 8);
+        CHECK(stored == 0xdeadbeefull, "stur wrote through alias");
+        /* stp x7, x8, [x2, #0x30] signed offset; ldp x9, x10, [x2, #0x30] */
+        r.x[7] = 111; r.x[8] = 222;
+        uint32_t stp = 0xa9000000u | ((0x30u / 8) << 15) | (8u << 10) | (2u << 5) | 7u;
+        uint32_t ldp = 0xa9400000u | ((0x30u / 8) << 15) | (10u << 10) | (2u << 5) | 9u;
+        CHECK(lp_emulate_fault(stp, &r, rx, sizeof backing, delta) == 1 &&
+              lp_emulate_fault(ldp, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[9] == 111 && r.x[10] == 222, "emulate stp/ldp pair");
+        /* str x1, [x2, x11] register offset */
+        r.x[11] = 0x40;
+        uint32_t strreg = 0xf8206800u | (11u << 16) | (2u << 5) | 1u;
+        CHECK(lp_emulate_fault(strreg, &r, rx, sizeof backing, delta) == 1,
+              "emulate str register offset");
+        /* out-of-region and unsupported forms are refused, not faked */
+        r.x[2] = rx + 0x8000;
+        CHECK(lp_emulate_fault(strx, &r, rx, sizeof backing, delta) == 0,
+              "emulate refuses out-of-region address");
+        CHECK(lp_emulate_fault(0xd65f03c0u /* ret */, &r, rx,
+                               sizeof backing, delta) == 0,
+              "emulate refuses non-load/store instruction");
+        /* diagnostics string renders */
+        char diag[1024];
+        lp_jit_diagnostics(diag, sizeof diag);
+        CHECK(strstr(diag, "csops status:") != NULL &&
+              strstr(diag, "CS_DEBUGGED:") != NULL,
+              "jit diagnostics renders csops + CS_DEBUGGED");
+    }
+
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
 }
