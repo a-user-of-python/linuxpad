@@ -4,18 +4,36 @@
 #include <stdint.h>
 
 /* Gate 1 native ELF runner.
- * Loads a static aarch64 Linux ELF into JIT executable memory, patches
- * every svc #0 site in executable segments to branch to a per-site
- * trampoline that enters the syscall shim, then jumps to the guest entry
- * with a Linux-style stack (argc/argv/envp/auxv).
- * Guest must be built -ffixed-x18 (Apple reserves x18). */
+ * Loads a static aarch64 Linux ELF into executable memory, patches every
+ * svc #0 site in executable segments to branch to a per-site trampoline
+ * that enters the syscall shim, then jumps to the guest entry with a
+ * Linux-style stack (argc/argv/envp/auxv).
+ * Guest must be built -ffixed-x18 (Apple reserves x18).
+ *
+ * Executable-memory acquisition (v0.1.1), in order:
+ *  1. mmap MAP_JIT (macOS / dynamic-codesigning environments). On
+ *     TXM/SPTM iOS devices this always returns EPERM for sideloaded
+ *     apps: com.apple.security.cs.allow-jit is a macOS Hardened Runtime
+ *     entitlement and does not grant MAP_JIT on iOS.
+ *  2. StikDebug TXM protocol: the app asks the attached debugger
+ *     (universal.js script) via brk #0xf00d to prepare an RX region,
+ *     creates a writable vm_remap alias of the same pages, writes the
+ *     guest through the alias, executes through the RX address, then
+ *     detaches. The region is cached and reused across runs (allocation
+ *     is effectively one-shot per debugger attach).
+ *  3. mmap RW + mprotect RX (pre-TXM debugged processes).
+ * Guest loads/stores that fault on the RX region (its .data/.bss live
+ * there) are emulated through the writable alias by the SIGSEGV handler.
+ */
 
 typedef struct {
     int ok;                 /* guest ran and exited cleanly */
     int exit_code;
     int svc_sites;          /* svc sites found + patched */
+    int emulated_faults;    /* guest load/store faults emulated via alias */
     double seconds;         /* wall time of guest run */
-    char error[256];        /* plain-language failure, empty on success */
+    char error[384];        /* plain-language failure, empty on success */
+    char method[96];        /* how executable memory was obtained */
     char *output;           /* captured guest stdout+stderr (malloc'd) */
     char *syscall_log;      /* one line per shimmed syscall (malloc'd) */
 } lp_result;
@@ -26,6 +44,12 @@ lp_result lp_run_guest(const char *elf_path);
 
 /* Native baseline: identical bench code compiled into the app. */
 uint64_t lp_native_bench(void);
+
+/* Human-readable JIT/process diagnostics: csops status flags (raw hex +
+ * decoded CS_DEBUGGED / CS_GET_TASK_ALLOW / CS_ADHOC / CS_RUNTIME),
+ * get-task-allow / allow-jit / dynamic-codesigning entitlement presence,
+ * cached-region state. Written into buf, always NUL-terminated. */
+void lp_jit_diagnostics(char *buf, size_t len);
 
 /* --- internals exposed for host unit tests --- */
 #define LP_SVC_ENCODING 0xd4000001u
@@ -39,5 +63,24 @@ uint32_t lp_encode_b(uint64_t from, uint64_t to);
 /* Syscall shim dispatch (also called from asm trampoline entry).
  * a0..a5 = Linux args, nr = x8. Returns Linux-style result/-errno. */
 long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr);
+
+/* Register file snapshot for load/store fault emulation. x[29]=fp,
+ * x[30]=lr; sp/pc separate. v[] holds FP/SIMD regs as lo/hi halves. */
+typedef struct {
+    uint64_t x[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint64_t v[32][2];
+} lp_regs;
+
+/* Emulate one guest load/store instruction that faulted on the RX region
+ * [rx_base, rx_base+rx_size), performing the memory access through the
+ * writable alias (effective_addr + alias_delta). Updates regs (including
+ * writeback) but NOT pc; caller advances pc by 4 on success.
+ * Returns 1 if emulated, 0 if the instruction form is unsupported or the
+ * effective address is outside the region. Host-testable. */
+int lp_emulate_fault(uint32_t instr, lp_regs *regs,
+                     uint64_t rx_base, uint64_t rx_size,
+                     int64_t alias_delta);
 
 #endif
