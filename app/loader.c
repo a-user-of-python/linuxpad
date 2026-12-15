@@ -3,7 +3,11 @@
 
 #include <errno.h>
 #include <setjmp.h>
+#define _XOPEN_SOURCE 700
 #include <signal.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#endif
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -16,6 +20,8 @@
 #ifdef __APPLE__
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
 #ifndef MAP_JIT
 #define MAP_JIT 0x0800
 #endif
@@ -65,6 +71,108 @@ static int g_exit_code;
 
 uint64_t lp_native_bench(void) { return lp_bench_run(); }
 
+/* ---------- JIT diagnostics (csops + entitlements) ---------- */
+/* csops status flags (bsd/sys/codesign.h). CS_ALLOW_JIT does not exist as
+ * a csops flag on iOS; allow-jit is a macOS entitlement, checked below via
+ * the entitlement query instead. */
+#define LP_CS_VALID        0x00000001u
+#define LP_CS_ADHOC        0x00000002u
+#define LP_CS_GET_TASK_ALLOW 0x00000004u
+#define LP_CS_HARD         0x00000100u
+#define LP_CS_KILL         0x00000200u
+#define LP_CS_ENFORCEMENT  0x00001000u
+#define LP_CS_RUNTIME      0x00010000u
+#define LP_CS_LINKER_SIGNED 0x00020000u
+#define LP_CS_PLATFORM_BINARY 0x04000000u
+#define LP_CS_DEBUGGED     0x10000000u
+#define LP_CS_SIGNED       0x20000000u
+#define LP_CS_DEV_CODE     0x40000000u
+
+#ifdef __APPLE__
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define LP_CS_OPS_STATUS 0
+static uint32_t lp_cs_status(void) {
+    uint32_t flags = 0;
+    if (csops(getpid(), LP_CS_OPS_STATUS, &flags, sizeof flags) != 0) return 0;
+    return flags;
+}
+/* SecTask entitlement query via dlsym (Security SPI; sideload workflow). */
+static int lp_entitlement_bool(const char *name) {
+    typedef void *(*create_fn)(void *);
+    typedef void *(*copy_fn)(void *, const void *, void *);
+    typedef const void *(*cfstr_fn)(const char *, int);
+    static create_fn create; static copy_fn copyv; static cfstr_fn cfstr;
+    static void *cf_true;
+    static int looked;
+    if (!looked) {
+        looked = 1;
+        void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
+        void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW);
+        if (sec) {
+            create = (create_fn)dlsym(sec, "SecTaskCreateFromSelf");
+            copyv = (copy_fn)dlsym(sec, "SecTaskCopyValueForEntitlement");
+        }
+        if (cf) {
+            cfstr = (cfstr_fn)dlsym(cf, "CFStringCreateWithCString");
+            void **t = (void **)dlsym(cf, "kCFBooleanTrue");
+            if (t) cf_true = *t;
+        }
+    }
+    if (!create || !copyv || !cfstr) return -1;
+    void *task = create(NULL);
+    if (!task) return -1;
+    const void *key = cfstr(name, 0x08000100 /* kCFStringEncodingUTF8 */);
+    void *val = copyv(task, key, NULL);
+    int result = (val != NULL && val == cf_true) ? 1 : 0;
+    return result;
+}
+#else
+static uint32_t lp_cs_status(void) { return 0; }
+static int lp_entitlement_bool(const char *name) { (void)name; return -1; }
+#endif
+
+/* Cached executable region (one-shot per debugger attach; reused). */
+enum lp_method { LP_M_NONE = 0, LP_M_MAP_JIT, LP_M_TXM_ALIAS, LP_M_MPROTECT };
+static unsigned char *g_rx, *g_rw;
+static size_t g_region_sz;
+static enum lp_method g_method;
+static const char *lp_method_name(enum lp_method m) {
+    switch (m) {
+    case LP_M_MAP_JIT: return "MAP_JIT";
+    case LP_M_TXM_ALIAS: return "StikDebug TXM prepared region + RW alias";
+    case LP_M_MPROTECT: return "mmap RW + mprotect RX (pre-TXM debugged)";
+    default: return "none yet";
+    }
+}
+
+void lp_jit_diagnostics(char *buf, size_t len) {
+    uint32_t cs = lp_cs_status();
+    int gta = lp_entitlement_bool("get-task-allow");
+    int aj = lp_entitlement_bool("com.apple.security.cs.allow-jit");
+    int dc = lp_entitlement_bool("dynamic-codesigning");
+    snprintf(buf, len,
+        "pid: %d\n"
+        "csops status: 0x%08x\n"
+        "CS_DEBUGGED: %s\n"
+        "CS_GET_TASK_ALLOW: %s\n"
+        "CS_ADHOC: %s  CS_RUNTIME: %s  CS_SIGNED: %s\n"
+        "entitlement get-task-allow: %s\n"
+        "entitlement allow-jit (macOS only): %s\n"
+        "entitlement dynamic-codesigning: %s\n"
+        "executable region: %s (%zu bytes)\n",
+        (int)getpid(), cs,
+        (cs & LP_CS_DEBUGGED) ? "YES (debugger attached)" : "no",
+        (cs & LP_CS_GET_TASK_ALLOW) ? "yes" : "no",
+        (cs & LP_CS_ADHOC) ? "yes" : "no",
+        (cs & LP_CS_RUNTIME) ? "yes" : "no",
+        (cs & LP_CS_SIGNED) ? "yes" : "no",
+        gta < 0 ? "unknown" : gta ? "yes" : "NO",
+        aj < 0 ? "unknown" : aj ? "yes" : "no",
+        dc < 0 ? "unknown" : dc ? "yes" : "no",
+        lp_method_name(g_method), g_region_sz);
+}
+
+
 /* ---------- svc scan / branch encode (host-testable) ---------- */
 int lp_scan_svc(const uint32_t *buf, size_t len, uint64_t base_va,
                 uint64_t *out, int cap) {
@@ -84,6 +192,147 @@ uint32_t lp_encode_b(uint64_t from, uint64_t to) {
     int64_t imm = diff >> 2;
     if (imm < -(1 << 25) || imm >= (1 << 25)) return 0;
     return 0x14000000u | (uint32_t)(imm & 0x03ffffff);
+}
+
+
+/* ---------- guest load/store fault emulation ----------
+ * On the TXM path the guest image lives in an RX region; its .data/.bss
+ * writes (and reads, if the region is execute-only) fault. The handler
+ * emulates the single instruction through the writable alias. Only the
+ * common load/store forms are decoded; anything else is reported
+ * plainly with pc/instruction/fault address, never silently skipped. */
+static uint64_t lp_reg(lp_regs *r, int n) { return n == 31 ? r->sp : r->x[n]; }
+static void lp_set_reg(lp_regs *r, int n, uint64_t v) {
+    if (n == 31) r->sp = v; else r->x[n] = v;
+}
+static int64_t lp_sext(uint64_t v, int bits) {
+    return (int64_t)(v << (64 - bits)) >> (64 - bits);
+}
+/* Perform one access of `size` bytes at guest addr via alias.
+ * is_load: read into *val (zero-extended). else write *val. */
+static int lp_alias_access(uint64_t addr, int size, int is_load,
+                           uint64_t *val, uint64_t rx_base, uint64_t rx_size,
+                           int64_t alias_delta) {
+    if (addr < rx_base || addr + (uint64_t)size > rx_base + rx_size) return 0;
+    unsigned char *p = (unsigned char *)(uintptr_t)(addr + (uint64_t)alias_delta);
+    if (is_load) {
+        uint64_t v = 0;
+        memcpy(&v, p, (size_t)size);
+        *val = v;
+    } else {
+        memcpy(p, val, (size_t)size);
+    }
+    return 1;
+}
+/* Load/store single register, shared tail. opc: 0 store, 1 load,
+ * 2 load sign-extend to 64, 3 load sign-extend to 32. fp: SIMD reg. */
+static int lp_ls_single(lp_regs *r, int size_log2, int opc, int fp,
+                        uint64_t addr, int rt,
+                        uint64_t rx_base, uint64_t rx_size, int64_t delta) {
+    int size = 1 << size_log2;
+    if (fp) {
+        if (opc > 1) return 0;
+        if (size_log2 == 3) size = 16; /* Q register */
+        unsigned char *vreg = (unsigned char *)&r->v[rt][0];
+        if (addr < rx_base || addr + (uint64_t)size > rx_base + rx_size) return 0;
+        unsigned char *p = (unsigned char *)(uintptr_t)(addr + (uint64_t)delta);
+        if (opc == 1) { memset(vreg, 0, 16); memcpy(vreg, p, (size_t)size); }
+        else memcpy(p, vreg, (size_t)size);
+        return 1;
+    }
+    if (opc == 0) {
+        uint64_t v = lp_reg(r, rt);
+        return lp_alias_access(addr, size, 0, &v, rx_base, rx_size, delta);
+    }
+    uint64_t v = 0;
+    if (!lp_alias_access(addr, size, 1, &v, rx_base, rx_size, delta)) return 0;
+    if (opc == 2) v = (uint64_t)lp_sext(v, size * 8);
+    else if (opc == 3) v = (uint64_t)(uint32_t)lp_sext(v, size * 8);
+    else if (size < 8) v &= (size == 4) ? 0xffffffffull : ((1ull << (size * 8)) - 1);
+    if (rt != 31) r->x[rt] = v; /* Rt=31 is xzr for loads */
+    return 1;
+}
+
+int lp_emulate_fault(uint32_t instr, lp_regs *r,
+                     uint64_t rx_base, uint64_t rx_size, int64_t delta) {
+    int rt = instr & 31;
+    int rn = (instr >> 5) & 31;
+    int size_log2 = (instr >> 30) & 3;
+    int fp = (instr >> 26) & 1;
+    int opc = (instr >> 22) & 3;
+
+    /* LDR (literal): opc 011000 imm19 Rt; FP variant has bit26 set. */
+    if ((instr & 0x3b000000u) == 0x18000000u) {
+        int64_t imm = lp_sext((instr >> 5) & 0x7ffff, 19) * 4;
+        uint64_t addr = (r->pc & ~3ull) + (uint64_t)imm;
+        if (fp) return lp_ls_single(r, size_log2, 1, 1, addr, rt, rx_base, rx_size, delta);
+        if (size_log2 == 0) return lp_ls_single(r, 2, 1, 0, addr, rt, rx_base, rx_size, delta);
+        if (size_log2 == 1) return lp_ls_single(r, 3, 1, 0, addr, rt, rx_base, rx_size, delta);
+        if (size_log2 == 2) return lp_ls_single(r, 2, 2, 0, addr, rt, rx_base, rx_size, delta);
+        return 0;
+    }
+    /* Load/store unsigned immediate: size 111 fp 01 opc imm12 Rn Rt */
+    if ((instr & 0x3b000000u) == 0x39000000u) {
+        uint64_t imm = ((instr >> 10) & 0xfff) << size_log2;
+        return lp_ls_single(r, size_log2, opc, fp, lp_reg(r, rn) + imm, rt,
+                            rx_base, rx_size, delta);
+    }
+    /* Load/store unscaled / pre / post index:
+     * size 111 fp 00 opc imm9 idx(2) Rn Rt; idx 00 unscaled, 01 post, 11 pre */
+    if ((instr & 0x3b200000u) == 0x38000000u) {
+        int idx = (instr >> 10) & 3;
+        if (idx == 2) return 0;
+        int64_t imm = lp_sext((instr >> 12) & 0x1ff, 9);
+        uint64_t base = lp_reg(r, rn);
+        uint64_t addr = (idx == 1) ? base : base + (uint64_t)imm;
+        if (!lp_ls_single(r, size_log2, opc, fp, addr, rt, rx_base, rx_size, delta))
+            return 0;
+        if (idx != 0) lp_set_reg(r, rn, base + (uint64_t)imm);
+        return 1;
+    }
+    /* Load/store register offset:
+     * size 111 fp 00 opc Rm option S 10 Rn Rt */
+    if ((instr & 0x3b200c00u) == 0x38200800u) {
+        int rm = (instr >> 16) & 31;
+        int option = (instr >> 13) & 7;
+        int shift = ((instr >> 12) & 1) ? size_log2 : 0;
+        uint64_t off;
+        switch (option) {
+        case 2: off = (uint64_t)(uint32_t)r->x[rm] << shift; break;      /* UXTW */
+        case 3: off = r->x[rm] << shift; break;                          /* LSL/UXTX */
+        case 6: off = (uint64_t)lp_sext(r->x[rm], 32) << shift; break;   /* SXTW */
+        case 7: off = (uint64_t)((int64_t)r->x[rm] << shift); break;     /* SXTX */
+        default: return 0;
+        }
+        return lp_ls_single(r, size_log2, opc, fp, lp_reg(r, rn) + off, rt,
+                            rx_base, rx_size, delta);
+    }
+    /* Load/store pair: opc2 101 fp idx(2) load imm7 Rt2 Rn Rt
+     * opc2: 00 = 32-bit, 10 = 64-bit (integer); FP: 00 S, 01 D, 10 Q.
+     * idx: 01 post, 10 signed offset, 11 pre. */
+    if (((instr >> 27) & 7) == 5 && ((instr >> 25) & 1) == 0) {
+        int idx = (instr >> 23) & 3;
+        if (idx == 0) return 0;
+        int load = (instr >> 22) & 1;
+        int rt2 = (instr >> 10) & 31;
+        int pair_size_log2;
+        if (fp) pair_size_log2 = size_log2 + 2;       /* S=2,D=3,Q=4 */
+        else pair_size_log2 = (size_log2 == 2) ? 3 : (size_log2 == 0) ? 2 : -1;
+        if (pair_size_log2 < 0) return 0;
+        int64_t imm = lp_sext((instr >> 15) & 0x7f, 7) << pair_size_log2;
+        uint64_t base = lp_reg(r, rn);
+        uint64_t addr = (idx == 1) ? base : base + (uint64_t)imm;
+        int esize = 1 << pair_size_log2;
+        int single_log2 = fp ? size_log2 : (pair_size_log2 == 3 ? 3 : 2);
+        if (!lp_ls_single(r, single_log2, load, fp, addr, rt, rx_base, rx_size, delta))
+            return 0;
+        if (!lp_ls_single(r, single_log2, load, fp, addr + (uint64_t)esize, rt2,
+                          rx_base, rx_size, delta))
+            return 0;
+        if (idx != 2) lp_set_reg(r, rn, base + (uint64_t)imm);
+        return 1;
+    }
+    return 0;
 }
 
 /* ---------- syscall shim ---------- */
@@ -176,7 +425,7 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         ret = munmap((void *)(uintptr_t)a0, (size_t)a1) == 0 ? 0 : -22;
         break;
     case SYS_mprotect:
-        /* Gate 1: guest region is already RWX under MAP_JIT; musl uses
+        /* Gate 1: musl uses
          * mprotect for RELRO/TLS guards. Report success, change nothing.
          * Documented simplification, revisited in Gate 2. */
         ret = 0;
@@ -251,13 +500,71 @@ static uint16_t rd16(const unsigned char *p) { uint16_t v; memcpy(&v, p, 2); ret
 static uint32_t rd32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t rd64(const unsigned char *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
-static void guest_signal_handler(int sig) {
-    if (g_guest_active) {
-        g_guest_signal = sig;
-        siglongjmp(g_exit_jmp, 3);
+/* Fault state for diagnostics. */
+static volatile sig_atomic_t g_emulated_faults;
+static uintptr_t g_last_fault_addr;
+static uint32_t g_last_fault_instr;
+static uintptr_t g_last_fault_pc;
+
+static void guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
+    if (!g_guest_active) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
     }
-    signal(sig, SIG_DFL);
-    raise(sig);
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
+    if ((sig == SIGSEGV || sig == SIGBUS) && info && g_rx) {
+        uintptr_t addr = (uintptr_t)info->si_addr;
+        if (addr >= (uintptr_t)g_rx && addr < (uintptr_t)g_rx + g_region_sz) {
+            ucontext_t *uc = (ucontext_t *)uctx;
+            lp_regs regs;
+            memset(&regs, 0, sizeof regs);
+            for (int i = 0; i < 29; i++) regs.x[i] = uc->uc_mcontext->__ss.__x[i];
+            regs.x[29] = uc->uc_mcontext->__ss.__fp;
+            regs.x[30] = uc->uc_mcontext->__ss.__lr;
+            regs.sp = uc->uc_mcontext->__ss.__sp;
+            regs.pc = uc->uc_mcontext->__ss.__pc;
+            memcpy(regs.v, uc->uc_mcontext->__ns.__v, sizeof regs.v);
+            uint32_t instr = 0;
+            /* Read the faulting instruction through the writable alias. */
+            if (regs.pc >= (uintptr_t)g_rx &&
+                regs.pc + 4 <= (uintptr_t)g_rx + g_region_sz) {
+                memcpy(&instr,
+                       g_rw + (regs.pc - (uintptr_t)g_rx), 4);
+            }
+            int64_t delta = (int64_t)((uintptr_t)g_rw - (uintptr_t)g_rx);
+            int done = 0;
+            if (g_method == LP_M_MPROTECT) {
+                /* Same mapping: temporarily make the page writable. */
+                uintptr_t page = addr & ~(uintptr_t)16383;
+                mprotect((void *)page, 16384, PROT_READ | PROT_WRITE);
+                done = lp_emulate_fault(instr, &regs, (uintptr_t)g_rx,
+                                        g_region_sz, 0);
+                mprotect((void *)page, 16384, PROT_READ | PROT_EXEC);
+            } else {
+                done = lp_emulate_fault(instr, &regs, (uintptr_t)g_rx,
+                                        g_region_sz, delta);
+            }
+            if (done) {
+                for (int i = 0; i < 29; i++) uc->uc_mcontext->__ss.__x[i] = regs.x[i];
+                uc->uc_mcontext->__ss.__fp = regs.x[29];
+                uc->uc_mcontext->__ss.__lr = regs.x[30];
+                uc->uc_mcontext->__ss.__sp = regs.sp;
+                uc->uc_mcontext->__ss.__pc = regs.pc + 4;
+                memcpy(uc->uc_mcontext->__ns.__v, regs.v, sizeof regs.v);
+                g_emulated_faults++;
+                return;
+            }
+            g_last_fault_addr = addr;
+            g_last_fault_instr = instr;
+            g_last_fault_pc = (uintptr_t)regs.pc;
+        }
+    }
+#else
+    (void)info; (void)uctx;
+#endif
+    g_guest_signal = sig;
+    siglongjmp(g_exit_jmp, 3);
 }
 
 /* Implemented in shim_asm.S (arm64). On other hosts (unit tests) the
@@ -271,6 +578,131 @@ extern void lp_enter_guest(void *entry, void *stack_top);
 #define HEAP_SZ (16u << 20)
 #define STACK_SZ (8u << 20)
 #define TRAMP_SZ 48u
+
+/* ---------- executable region acquisition ---------- */
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+extern void *lp_jit26_prepare(void *address, size_t length);
+extern void lp_jit26_detach(void);
+#endif
+
+static sigjmp_buf g_trap_jmp;
+static volatile sig_atomic_t g_expecting_trap;
+static void trap_guard_handler(int sig) {
+    if (g_expecting_trap) {
+        g_expecting_trap = 0;
+        siglongjmp(g_trap_jmp, 1);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* Obtain (or reuse) an executable region of at least `need` bytes.
+ * Sets g_rx (execute/read address), g_rw (writable alias), g_method.
+ * Returns 0 on success; on failure returns -1 and fills err. */
+static int lp_acquire_region(size_t need, char *err, size_t errlen) {
+    if (g_rx && g_region_sz >= need) return 0; /* cached, one-shot */
+    if (g_rx) {
+        snprintf(err, errlen,
+                 "cached executable region too small (%zu < %zu); "
+                 "restart the app and re-enable JIT", g_region_sz, need);
+        return -1;
+    }
+    size_t size = (need + 16383) & ~(size_t)16383;
+
+    /* 1. MAP_JIT (macOS / dynamic-codesigning). EPERM on TXM iOS. */
+#ifdef __APPLE__
+    {
+        void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+        if (p != MAP_FAILED) {
+            g_rx = g_rw = (unsigned char *)p;
+            g_region_sz = size;
+            g_method = LP_M_MAP_JIT;
+            return 0;
+        }
+    }
+#endif
+
+    uint32_t cs = lp_cs_status();
+    if (!(cs & LP_CS_DEBUGGED)) {
+        snprintf(err, errlen,
+                 "JIT executable mapping refused (MAP_JIT: %s) and no debugger "
+                 "is attached (csops=0x%08x, CS_DEBUGGED clear). Tap "
+                 "\"Request JIT from StikDebug\", approve the request, then "
+                 "run again — or launch LinuxPad from StikDebug's JIT tab "
+                 "with the universal.js script.",
+                 strerror(errno), cs);
+        return -1;
+    }
+
+    /* 2. StikDebug TXM protocol: ask the attached debugger's universal
+     * script to prepare an RX region (brk #0xf00d, x16=1, NULL address
+     * selects fresh allocation), then alias it writable with vm_remap. */
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
+    {
+        struct sigaction sa, old_trap;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = trap_guard_handler;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTRAP, &sa, &old_trap);
+        void *rx = NULL;
+        g_expecting_trap = 1;
+        if (sigsetjmp(g_trap_jmp, 1) == 0) {
+            rx = lp_jit26_prepare(NULL, size);
+        }
+        g_expecting_trap = 0;
+        if (rx) {
+            vm_address_t rw = 0;
+            vm_prot_t cur = 0, max = 0;
+            kern_return_t kr = vm_remap(mach_task_self(), &rw, size, 0,
+                                        VM_FLAGS_ANYWHERE, mach_task_self(),
+                                        (vm_address_t)(uintptr_t)rx, FALSE,
+                                        &cur, &max, VM_INHERIT_NONE);
+            if (kr == KERN_SUCCESS) {
+                kr = vm_protect(mach_task_self(), rw, size, FALSE,
+                                VM_PROT_READ | VM_PROT_WRITE);
+            }
+            if (kr == KERN_SUCCESS) {
+                g_rx = (unsigned char *)rx;
+                g_rw = (unsigned char *)(uintptr_t)rw;
+                g_region_sz = size;
+                g_method = LP_M_TXM_ALIAS;
+                /* Detach: region stays executable, guest runs debugger-free. */
+                g_expecting_trap = 1;
+                if (sigsetjmp(g_trap_jmp, 1) == 0) lp_jit26_detach();
+                g_expecting_trap = 0;
+                sigaction(SIGTRAP, &old_trap, NULL);
+                return 0;
+            }
+            snprintf(err, errlen,
+                     "StikDebug prepared an RX region at %p but vm_remap/"
+                     "vm_protect for the writable alias failed (kr=%d)",
+                     rx, (int)kr);
+            sigaction(SIGTRAP, &old_trap, NULL);
+            return -1;
+        }
+        sigaction(SIGTRAP, &old_trap, NULL);
+        /* Fall through to mprotect path (pre-TXM debugged). */
+    }
+#endif
+
+    /* 3. Pre-TXM debugged: mmap RW now, mprotect RX after writing. */
+    {
+        void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            g_rx = g_rw = (unsigned char *)p;
+            g_region_sz = size;
+            g_method = LP_M_MPROTECT;
+            return 0;
+        }
+    }
+    snprintf(err, errlen,
+             "could not obtain executable memory by any method "
+             "(csops=0x%08x). If StikDebug launched the app, make sure the "
+             "universal.js script is selected for LinuxPad.", cs);
+    return -1;
+}
 
 lp_result lp_run_guest(const char *elf_path) {
     lp_result r;
@@ -329,38 +761,44 @@ lp_result lp_run_guest(const char *elf_path) {
     }
     r.svc_sites = svc_total;
     size_t tramp_sz = ((size_t)svc_total * TRAMP_SZ + PAGE_SZ - 1) & ~(size_t)(PAGE_SZ - 1);
-    size_t region_sz = image_sz + tramp_sz + HEAP_SZ;
+    size_t region_sz = image_sz + tramp_sz;
 
-    int map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
-#ifdef __APPLE__
-    map_flags |= MAP_JIT;
-#endif
-    unsigned char *region = mmap(NULL, region_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                 map_flags, -1, 0);
-    if (region == MAP_FAILED) {
-        snprintf(r.error, sizeof r.error,
-                 "JIT executable mapping refused (%s). Enable JIT for LinuxPad "
-                 "(StikDebug) and try again; without JIT the guest cannot run natively.",
-                 strerror(errno));
+    if (lp_acquire_region(region_sz, r.error, sizeof r.error) != 0) {
         free(elf);
         goto done;
     }
+    snprintf(r.method, sizeof r.method, "%s", lp_method_name(g_method));
+    /* Guest executes/reads at RX addresses (bias); host writes the image
+     * through the writable alias (rw_bias). Same pages on TXM path. */
+    uintptr_t bias = (uintptr_t)g_rx - (uintptr_t)lo;
+    uintptr_t rw_bias = (uintptr_t)g_rw - (uintptr_t)lo;
 #ifdef __APPLE__
-    lp_jit_write_protect(0); /* writable */
+    if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(0); /* writable */
+    if (g_method == LP_M_MPROTECT)
+        mprotect(g_rx, g_region_sz, PROT_READ | PROT_WRITE);
 #endif
-    uintptr_t bias = (uintptr_t)region - (uintptr_t)lo;
+    memset(g_rw, 0, region_sz);
 
     for (int i = 0; i < e_phnum; i++) {
         const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
         if (rd32(ph) != 1) continue;
         uint64_t off = rd64(ph + 8), va = rd64(ph + 16);
         uint64_t filesz = rd64(ph + 32), memsz = rd64(ph + 40);
-        unsigned char *dst = (unsigned char *)(uintptr_t)(va + bias);
+        unsigned char *dst = (unsigned char *)(uintptr_t)(va + rw_bias);
         memcpy(dst, elf + off, (size_t)filesz);
         if (memsz > filesz) memset(dst + filesz, 0, (size_t)(memsz - filesz));
     }
 
-    g_heap_base = (uintptr_t)region + image_sz + tramp_sz;
+    /* Heap is plain RW memory, separate from the executable region. */
+    static unsigned char *heap;
+    if (!heap) heap = mmap(NULL, HEAP_SZ, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (heap == MAP_FAILED) {
+        snprintf(r.error, sizeof r.error, "heap mmap failed: %s", strerror(errno));
+        free(elf);
+        goto done;
+    }
+    g_heap_base = (uintptr_t)heap;
     g_heap_end = g_heap_base + HEAP_SZ;
     g_brk = g_heap_base;
 
@@ -368,14 +806,14 @@ lp_result lp_run_guest(const char *elf_path) {
      * Trampoline: ldr x17, ret_addr; ldr x16, shim_entry; br x16;
      *             .quad ret_addr; .quad shim_entry   (48 bytes w/ pad)
      * Absolute literals solve the +-128MB branch range to host code. */
-    unsigned char *tramp = region + image_sz;
+    unsigned char *tramp = g_rw + image_sz;
     int tramp_idx = 0;
     bool patch_ok = true;
     for (int i = 0; i < e_phnum && patch_ok; i++) {
         const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
         if (rd32(ph) != 1 || !(rd32(ph + 4) & 1)) continue;
         uint64_t va = rd64(ph + 16), filesz = rd64(ph + 32);
-        uint32_t *text = (uint32_t *)(uintptr_t)(va + bias);
+        uint32_t *text = (uint32_t *)(uintptr_t)(va + rw_bias);
         for (uint64_t j = 0; j + 4 <= filesz; j += 4) {
             if (text[j / 4] != LP_SVC_ENCODING) continue;
             uint64_t site = va + bias + j;
@@ -392,7 +830,9 @@ lp_result lp_run_guest(const char *elf_path) {
             memcpy(stub + 12, &ret_addr, 8);
             memcpy(stub + 20, &entry_addr, 8);
             memset(stub + 28, 0, TRAMP_SZ - 28);
-            uint32_t b = lp_encode_b(site, (uint64_t)(uintptr_t)stub);
+            uint64_t stub_rx = (uint64_t)(uintptr_t)(g_rx + image_sz) +
+                               (uint64_t)tramp_idx * TRAMP_SZ;
+            uint32_t b = lp_encode_b(site, stub_rx);
             if (!b) { patch_ok = false; break; }
             text[j / 4] = b;
             tramp_idx++;
@@ -401,7 +841,6 @@ lp_result lp_run_guest(const char *elf_path) {
     free(elf);
     if (!patch_ok) {
         snprintf(r.error, sizeof r.error, "svc trampoline out of branch range");
-        munmap(region, region_sz);
         goto done;
     }
 
@@ -410,7 +849,6 @@ lp_result lp_run_guest(const char *elf_path) {
                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (stack == MAP_FAILED) {
         snprintf(r.error, sizeof r.error, "stack mmap failed: %s", strerror(errno));
-        munmap(region, region_sz);
         goto done;
     }
     uintptr_t sp = (uintptr_t)stack + STACK_SZ;
@@ -450,14 +888,19 @@ lp_result lp_run_guest(const char *elf_path) {
     memcpy((void *)sp, words, (size_t)w * 8);
 
 #ifdef __APPLE__
-    lp_jit_write_protect(1); /* executable, not writable */
-    sys_icache_invalidate(region, region_sz);
+    if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(1);
+    if (g_method == LP_M_MPROTECT)
+        mprotect(g_rx, g_region_sz, PROT_READ | PROT_EXEC);
+    sys_icache_invalidate(g_rx, region_sz);
 #endif
+    g_emulated_faults = 0;
+    g_last_fault_addr = 0; g_last_fault_instr = 0; g_last_fault_pc = 0;
 
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
     struct sigaction sa, old_ill, old_segv, old_bus;
     memset(&sa, 0, sizeof sa);
-    sa.sa_handler = guest_signal_handler;
+    sa.sa_sigaction = guest_signal_handler;
+    sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGILL, &sa, &old_ill);
     sigaction(SIGSEGV, &sa, &old_segv);
@@ -477,9 +920,13 @@ lp_result lp_run_guest(const char *elf_path) {
         r.exit_code = g_exit_code;
     } else {
         snprintf(r.error, sizeof r.error,
-                 "guest trapped with signal %d (%s). Possible causes: TPIDR_EL0 "
-                 "access refused, bad guest pointer, or unpatched svc.",
-                 (int)g_guest_signal, strsignal((int)g_guest_signal));
+                 "guest trapped with signal %d (%s) at pc=0x%lx "
+                 "instr=0x%08x fault_addr=0x%lx after %d emulated faults. "
+                 "Possible causes: TPIDR_EL0 access refused, unsupported "
+                 "load/store form, bad guest pointer, or unpatched svc.",
+                 (int)g_guest_signal, strsignal((int)g_guest_signal),
+                 (unsigned long)g_last_fault_pc, g_last_fault_instr,
+                 (unsigned long)g_last_fault_addr, (int)g_emulated_faults);
     }
     g_guest_active = 0;
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -493,7 +940,8 @@ lp_result lp_run_guest(const char *elf_path) {
 #endif
 
     munmap(stack, STACK_SZ);
-    munmap(region, region_sz);
+    /* Executable region is cached for reuse; do not munmap. */
+    r.emulated_faults = (int)g_emulated_faults;
 done:
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
