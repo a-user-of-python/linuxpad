@@ -57,3 +57,23 @@ _lp_enter_guest:
     mov x29, xzr
     mov x30, xzr
     br x0
+
+    .globl _lp_jit26_prepare
+    .p2align 2
+// void *lp_jit26_prepare(void *address /*x0*/, size_t length /*x1*/)
+// StikDebug universal.js TXM protocol: brk #0xf00d, command in x16.
+// x16=1 prepare region; NULL address = debugger allocates RX mapping,
+// returns its address in x0. Only call while CS_DEBUGGED with the
+// universal script attached; unserviced brk raises SIGTRAP (guarded).
+_lp_jit26_prepare:
+    mov x16, #1
+    brk #0xf00d
+    ret
+
+    .globl _lp_jit26_detach
+    .p2align 2
+// void lp_jit26_detach(void)  -- x16=0: debugger detaches, region stays.
+_lp_jit26_detach:
+    mov x16, #0
+    brk #0xf00d
+    ret
