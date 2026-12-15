@@ -1,0 +1,73 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host unit tests (patcher + shim + guest ELF shape)
+        run: |
+          clang -O2 -Wall -Wextra -o /tmp/test_patcher \
+            tests/test_patcher.c app/loader.c guest/bench.c
+          /tmp/test_patcher guest/guest.elf
+
+      - name: Verify guest ELF is static musl aarch64, no x18 use
+        run: |
+          file guest/guest.elf
+          file guest/guest.elf | grep -q "ARM aarch64"
+          file guest/guest.elf | grep -q "statically linked"
+          if otool -tv guest/guest.elf 2>/dev/null | grep -qw x18; then
+            echo "guest uses x18 - must be built -ffixed-x18"; exit 1
+          fi
+          echo "guest ELF checks passed"
+
+      - name: Build app (arm64, iOS 17+)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p build/LinuxPad.app
+          xcrun --sdk iphoneos clang -arch arm64 \
+            -miphoneos-version-min=17.0 -isysroot "$SDK" \
+            -O2 -Wall -Wextra -c app/loader.c -o build/loader.o
+          xcrun --sdk iphoneos clang -arch arm64 \
+            -miphoneos-version-min=17.0 -isysroot "$SDK" \
+            -O2 -Wall -Wextra -c guest/bench.c -o build/bench.o
+          xcrun --sdk iphoneos clang -arch arm64 \
+            -miphoneos-version-min=17.0 -isysroot "$SDK" \
+            -c app/shim_asm.S -o build/shim_asm.o
+          xcrun --sdk iphoneos swiftc \
+            -target arm64-apple-ios17.0 -sdk "$SDK" \
+            -import-objc-header app/bridge.h \
+            -O \
+            app/LinuxPadApp.swift app/ContentView.swift \
+            build/loader.o build/bench.o build/shim_asm.o \
+            -o build/LinuxPad.app/LinuxPad
+          cp app/Info.plist build/LinuxPad.app/Info.plist
+          cp guest/guest.elf build/LinuxPad.app/guest.elf
+          plutil -lint build/LinuxPad.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" \
+            build/LinuxPad.app/Info.plist | grep -qx "com.user.linuxpad"
+          file build/LinuxPad.app/LinuxPad
+          file build/LinuxPad.app/LinuxPad | grep -q "arm64"
+
+      - name: Ad-hoc sign with entitlements, package IPA
+        run: |
+          codesign --force --sign - \
+            --entitlements app/LinuxPad.entitlements \
+            build/LinuxPad.app
+          codesign -dv build/LinuxPad.app 2>&1 | head -5
+          mkdir -p build/Payload
+          cp -R build/LinuxPad.app build/Payload/
+          cd build && zip -qry "LinuxPad v0.1.ipa" Payload
+          ls -lh "LinuxPad v0.1.ipa"
+          unzip -l "LinuxPad v0.1.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LinuxPad-v0.1-unsigned
+          path: build/LinuxPad v0.1.ipa
