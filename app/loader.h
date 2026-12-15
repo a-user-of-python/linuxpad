@@ -68,6 +68,19 @@ uint32_t lp_encode_b(uint64_t from, uint64_t to);
 #define LP_TRAMP_SZ 32u
 int lp_build_trampoline(unsigned char *stub, uint64_t ret_addr,
                         uint64_t shim_addr);
+/* TPIDR_EL0 virtualization (v0.1.3): XNU does not preserve TPIDR_EL0
+ * for EL0 code (Darwin TLS uses TPIDRRO_EL0); on device the guest's
+ * musl TLS base was clobbered to 0x1007 across the bench, so
+ * __errno_location returned 0xf63 and __libc_free segfaulted.
+ * Every mrs/msr TPIDR_EL0 site is patched to a trampoline that
+ * loads/stores a host-maintained cell instead of the real register. */
+#define LP_MRS_TPIDR_BASE 0xd53bd040u
+#define LP_MSR_TPIDR_BASE 0xd51bd040u
+#define LP_TPIDR_TRAMP_SZ 48u
+int lp_is_tpidr(uint32_t instr); /* 1=mrs, 2=msr, 0=neither */
+int lp_build_tpidr_trampoline(unsigned char *stub, uint64_t stub_rx,
+                              uint64_t ret_addr, uint64_t cell_addr,
+                              uint32_t instr);
 /* Build the hand-written asm smoke guest at dst (executed at rx_base):
  * write(1,"smoke-ok\n",9) via the shim entry, then exit_group(42) via
  * the shim. Separates loader/entry/shim bugs from musl startup bugs.

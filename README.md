@@ -21,9 +21,15 @@ work is making Linux-ABI code survive inside an iOS process:
 2. **Syscalls** — every Linux `svc #0` site is patched ahead of time to
    branch (via a per-site trampoline with absolute-address literals) into
    a syscall shim. No signal trapping on the hot path.
-3. **x18** — reserved by Apple's arm64 ABI. Guests are built
+3. **TPIDR_EL0** — XNU does not preserve it for EL0 code (Darwin TLS
+   uses TPIDRRO_EL0). v0.1.2 device evidence: musl startup, printf and
+   the bench ran, then `__libc_free` segfaulted dereferencing
+   `__errno_location` = 0xf63, i.e. TPIDR_EL0 had been clobbered to
+   0x1007. v0.1.3 patches every `mrs`/`msr TPIDR_EL0` site to a
+   trampoline backed by a host cell, same as svc patching.
+4. **x18** — reserved by Apple's arm64 ABI. Guests are built
    `-ffixed-x18`; the host also saves/restores x18 around guest entry.
-4. **No real processes** — iOS apps cannot fork/exec. Later gates fake
+5. **No real processes** — iOS apps cannot fork/exec. Later gates fake
    processes as threads in one address space (the iSH model), with the
    limits that implies.
 
@@ -33,7 +39,7 @@ command buffers, host replays them through MoltenVK/Metal
 
 ## Gates (kill criteria included)
 
-- **Gate 1 (v0.1.2; v0.1 failed on device: MAP_JIT EPERM under TXM;
+- **Gate 1 (v0.1.3; v0.1 failed on device: MAP_JIT EPERM under TXM;
   v0.1.1 acquired the TXM region then segfaulted)** — static musl hello + compute loop,
   svc-patched, JIT-mapped, measured vs the identical compute compiled
   into the app, median of 3, same session. Pass: guest within ~15% of
@@ -89,7 +95,7 @@ unknown syscalls return `-ENOSYS` and are logged, never faked;
 
 GitHub Actions (`macos-26`, standard free runner) builds an unsigned IPA:
 host tests → guest ELF verification → arm64 app build → ad-hoc sign with
-entitlements → `LinuxPad v0.1.2.ipa` artifact. Sideload it, tap **Request JIT
+entitlements → `LinuxPad v0.1.3.ipa` artifact. Sideload it, tap **Request JIT
 from StikDebug** (approve there) or launch it from StikDebug's JIT tab
 with universal.js, confirm CS_DEBUGGED in the diagnostics, then tap
 **Run Gate 1 test**.

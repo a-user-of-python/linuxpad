@@ -77,6 +77,10 @@ static volatile long g_last_syscall_nr;
 static volatile long g_syscall_count;
 static uintptr_t g_last_fault_lr, g_last_fault_sp;
 static char g_smoke_result[256];
+/* Virtual guest TPIDR_EL0 (see loader.h). Host cell, reset per run. */
+static volatile uint64_t g_guest_tpidr;
+static int g_tpidr_sites;
+static uintptr_t g_last_fault_tpidr_raw;
 
 uint64_t lp_native_bench(void) { return lp_bench_run(); }
 
@@ -355,6 +359,7 @@ enum {
     SYS_brk = 214, SYS_munmap = 215, SYS_mmap = 222, SYS_mprotect = 226,
     SYS_ioctl = 29, SYS_prlimit64 = 261, SYS_getrandom = 278,
     SYS_set_robust_list = 99, SYS_readlinkat = 78, SYS_openat = 56,
+    SYS_readv = 65, SYS_writev = 66, SYS_madvise = 233, SYS_futex = 98,
 };
 
 static const char *sys_name(long nr) {
@@ -376,6 +381,8 @@ static const char *sys_name(long nr) {
     case SYS_set_robust_list: return "set_robust_list";
     case SYS_readlinkat: return "readlinkat";
     case SYS_openat: return "openat";
+    case SYS_readv: return "readv"; case SYS_writev: return "writev";
+    case SYS_madvise: return "madvise"; case SYS_futex: return "futex";
     default: return "?";
     }
 }
@@ -394,6 +401,27 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         break;
     case SYS_read:
         ret = 0; /* EOF */
+        break;
+    case SYS_writev: {
+        /* struct iovec { void *iov_base; size_t iov_len; } */
+        if (a0 != 1 && a0 != 2) { ret = -9; break; }
+        long total = 0;
+        for (long i = 0; i < a2; i++) {
+            const unsigned char *iov =
+                (const unsigned char *)(uintptr_t)a1 + i * 16;
+            uintptr_t base; size_t len;
+            memcpy(&base, iov, 8); memcpy(&len, iov + 8, 8);
+            sb_put(&g_out, (const char *)base, len);
+            total += (long)len;
+        }
+        ret = total;
+        break;
+    }
+    case SYS_readv:
+        ret = 0; /* EOF, like read */
+        break;
+    case SYS_madvise:
+        ret = 0; /* hint only; musl mallocng uses it on free */
         break;
     case SYS_close:
         ret = 0;
@@ -515,6 +543,41 @@ int lp_build_trampoline(unsigned char *stub, uint64_t ret_addr,
     return (int)LP_TRAMP_SZ;
 }
 
+int lp_is_tpidr(uint32_t instr) {
+    if ((instr & ~31u) == LP_MRS_TPIDR_BASE) return 1;
+    if ((instr & ~31u) == LP_MSR_TPIDR_BASE) return 2;
+    return 0;
+}
+
+/* 48-byte trampoline; literal cell address at +32 (8-aligned).
+ * mrs Xt: ldr Xt,[pc,#32]; ldr Xt,[Xt]; b ret   (clobbers only Xt)
+ * msr Xt: str x16,[sp,#-16]!; ldr x16,[pc,#28]; str Xt,[x16];
+ *         ldr x16,[sp],#16; b ret               (x16 saved/restored)
+ * Encodings verified against clang/llvm-objdump. */
+int lp_build_tpidr_trampoline(unsigned char *stub, uint64_t stub_rx,
+                              uint64_t ret_addr, uint64_t cell_addr,
+                              uint32_t instr) {
+    int kind = lp_is_tpidr(instr);
+    if (!kind) return 0;
+    uint32_t rt = instr & 31u;
+    uint32_t *sw = (uint32_t *)stub;
+    for (int i = 0; i < 12; i++) sw[i] = 0xd503201fu; /* nop */
+    if (kind == 1) {
+        sw[0] = 0x58000100u | rt;              /* ldr Xt, [pc, #32] */
+        sw[1] = 0xf9400000u | (rt << 5) | rt;  /* ldr Xt, [Xt] */
+        sw[2] = lp_encode_b(stub_rx + 8, ret_addr);
+    } else {
+        sw[0] = 0xf81f0ff0u;                   /* str x16, [sp, #-16]! */
+        sw[1] = 0x580000f0u;                   /* ldr x16, [pc, #28] -> +32 */
+        sw[2] = 0xf9000200u | rt;              /* str Xt, [x16] */
+        sw[3] = 0xf84107f0u;                   /* ldr x16, [sp], #16 */
+        sw[4] = lp_encode_b(stub_rx + 16, ret_addr);
+    }
+    if ((kind == 1 && !sw[2]) || (kind == 2 && !sw[4])) return 0;
+    memcpy(stub + 32, &cell_addr, 8);
+    return (int)LP_TPIDR_TRAMP_SZ;
+}
+
 /* Smoke guest (hand asm, encodings verified with clang/llvm-objdump):
  *   mov x0,#1; adr x1,msg; mov x2,#9; mov x8,#64 (write)
  *   ldr x17,ret1; ldr x16,shim; br x16        ; shim returns to ret1
@@ -580,6 +643,8 @@ static void guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
         ucontext_t *uc0 = (ucontext_t *)uctx;
         if (uc0) {
             g_last_fault_pc = (uintptr_t)uc0->uc_mcontext->__ss.__pc;
+            { uint64_t raw; __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(raw));
+              g_last_fault_tpidr_raw = (uintptr_t)raw; }
             g_last_fault_lr = (uintptr_t)uc0->uc_mcontext->__ss.__lr;
             g_last_fault_sp = (uintptr_t)uc0->uc_mcontext->__ss.__sp;
             if (g_rx && g_last_fault_pc >= (uintptr_t)g_rx &&
@@ -789,6 +854,7 @@ lp_result lp_run_guest(const char *elf_path) {
     g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
     g_last_fault_addr = 0; g_last_fault_instr = 0;
     snprintf(g_smoke_result, sizeof g_smoke_result, "smoke: not run");
+    g_guest_tpidr = 0; g_tpidr_sites = 0; g_last_fault_tpidr_raw = 0;
 
     FILE *f = fopen(elf_path, "rb");
     if (!f) { snprintf(r.error, sizeof r.error, "cannot open guest ELF: %s", strerror(errno)); goto done; }
@@ -854,7 +920,19 @@ lp_result lp_run_guest(const char *elf_path) {
                                  (size_t)rd64(ph + 32), rd64(ph + 16), NULL, 0);
     }
     r.svc_sites = svc_total;
-    size_t tramp_sz = ((size_t)svc_total * TRAMP_SZ + PAGE_SZ - 1) & ~(size_t)(PAGE_SZ - 1);
+    int tpidr_total = 0;
+    for (int i = 0; i < e_phnum; i++) {
+        const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
+        if (rd32(ph) != 1 || !(rd32(ph + 4) & 1)) continue;
+        const uint32_t *text = (const uint32_t *)(elf + rd64(ph + 8));
+        uint64_t filesz = rd64(ph + 32);
+        for (uint64_t j = 0; j + 4 <= filesz; j += 4)
+            if (lp_is_tpidr(text[j / 4])) tpidr_total++;
+    }
+    g_tpidr_sites = tpidr_total;
+    size_t tramp_sz = ((size_t)svc_total * TRAMP_SZ +
+                       (size_t)tpidr_total * LP_TPIDR_TRAMP_SZ +
+                       PAGE_SZ - 1) & ~(size_t)(PAGE_SZ - 1);
     size_t region_sz = image_sz + tramp_sz + PAGE_SZ; /* + smoke page */
 
     if (lp_acquire_region(region_sz, r.error, sizeof r.error) != 0) {
@@ -943,7 +1021,7 @@ lp_result lp_run_guest(const char *elf_path) {
         free(g_out.buf); free(g_log.buf);
         g_out = (sbuf){0}; g_log = (sbuf){0};
         g_exit_code = 0; g_guest_signal = 0;
-        g_last_syscall_nr = -1; g_syscall_count = 0;
+        g_last_syscall_nr = -1; g_syscall_count = 0; g_guest_tpidr = 0;
         if (strncmp(g_smoke_result, "smoke: PASS", 11) != 0) {
             snprintf(r.error, sizeof r.error,
                      "smoke guest failed, musl guest not attempted: %s",
@@ -991,7 +1069,7 @@ lp_result lp_run_guest(const char *elf_path) {
      *             .quad ret_addr; .quad shim_entry   (48 bytes w/ pad)
      * Absolute literals solve the +-128MB branch range to host code. */
     unsigned char *tramp = g_rw + image_sz;
-    int tramp_idx = 0;
+    int tramp_idx = 0, tpidr_idx = 0;
     bool patch_ok = true;
     for (int i = 0; i < e_phnum && patch_ok; i++) {
         const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
@@ -999,6 +1077,24 @@ lp_result lp_run_guest(const char *elf_path) {
         uint64_t va = rd64(ph + 16), filesz = rd64(ph + 32);
         uint32_t *text = (uint32_t *)(uintptr_t)(va + rw_bias);
         for (uint64_t j = 0; j + 4 <= filesz; j += 4) {
+            if (lp_is_tpidr(text[j / 4])) {
+                uint64_t site = va + bias + j;
+                unsigned char *stub = tramp + (size_t)svc_total * TRAMP_SZ +
+                    (size_t)tpidr_idx * LP_TPIDR_TRAMP_SZ;
+                uint64_t stub_rx = (uint64_t)(uintptr_t)(g_rx + image_sz) +
+                    (uint64_t)svc_total * TRAMP_SZ +
+                    (uint64_t)tpidr_idx * LP_TPIDR_TRAMP_SZ;
+                if (!lp_build_tpidr_trampoline(
+                        stub, stub_rx, site + 4,
+                        (uint64_t)(uintptr_t)&g_guest_tpidr, text[j / 4])) {
+                    patch_ok = false; break;
+                }
+                uint32_t b = lp_encode_b(site, stub_rx);
+                if (!b) { patch_ok = false; break; }
+                text[j / 4] = b;
+                tpidr_idx++;
+                continue;
+            }
             if (text[j / 4] != LP_SVC_ENCODING) continue;
             uint64_t site = va + bias + j;
             unsigned char *stub = tramp + (size_t)tramp_idx * TRAMP_SZ;
@@ -1142,7 +1238,8 @@ done:
              "region=0x%lx size=%zu bias=0x%lx image_lo=0x%lx "
              "entry=0x%lx svc_sites=%d syscalls=%ld last_syscall=%s/%ld "
              "emulated_faults=%d fault_pc=0x%lx fault_lr=0x%lx "
-             "fault_sp=0x%lx fault_addr=0x%lx fault_instr=0x%08x",
+             "fault_sp=0x%lx fault_addr=0x%lx fault_instr=0x%08x "
+             "tpidr_sites=%d guest_tpidr=0x%lx raw_tpidr=0x%lx",
              (unsigned long)g_crumb_region, g_region_sz,
              (unsigned long)g_crumb_bias, (unsigned long)g_crumb_lo,
              (unsigned long)g_crumb_entry, r.svc_sites,
@@ -1152,7 +1249,9 @@ done:
              (unsigned long)g_last_fault_pc,
              (unsigned long)g_last_fault_lr,
              (unsigned long)g_last_fault_sp,
-             (unsigned long)g_last_fault_addr, g_last_fault_instr);
+             (unsigned long)g_last_fault_addr, g_last_fault_instr,
+             g_tpidr_sites, (unsigned long)g_guest_tpidr,
+             (unsigned long)g_last_fault_tpidr_raw);
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
     return r;

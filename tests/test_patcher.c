@@ -182,6 +182,34 @@ int main(int argc, char **argv) {
               "smoke literals point at ret1/ret2/shim, message present");
     }
 
+    /* TPIDR virtualization trampolines (v0.1.3 device fault). */
+    {
+        unsigned char stub[LP_TPIDR_TRAMP_SZ];
+        uint32_t w[12]; uint64_t lit;
+        int used = lp_build_tpidr_trampoline(stub, 0x100000, 0x100100,
+                                             0x200000, 0xd53bd041u /* mrs x1 */);
+        memcpy(w, stub, sizeof w); memcpy(&lit, stub + 32, 8);
+        CHECK(used == 48 && w[0] == 0x58000101u && w[1] == 0xf9400021u &&
+              w[2] == lp_encode_b(0x100008, 0x100100) && lit == 0x200000,
+              "mrs tpidr trampoline encodings + cell literal");
+        used = lp_build_tpidr_trampoline(stub, 0x100000, 0x100100,
+                                         0x200000, 0xd51bd040u /* msr x0 */);
+        memcpy(w, stub, sizeof w); memcpy(&lit, stub + 32, 8);
+        CHECK(used == 48 && w[0] == 0xf81f0ff0u && w[1] == 0x580000f0u &&
+              w[2] == 0xf9000200u && w[3] == 0xf84107f0u &&
+              w[4] == lp_encode_b(0x100010, 0x100100) && lit == 0x200000,
+              "msr tpidr trampoline encodings + cell literal");
+        CHECK(lp_is_tpidr(0xd53bd040u) == 1 && lp_is_tpidr(0xd51bd05fu) == 2 &&
+              lp_is_tpidr(0xd53bd060u) == 0 && lp_is_tpidr(0xd65f03c0u) == 0,
+              "tpidr site classifier exact");
+        /* writev shim: two iovecs appended, total returned */
+        struct { const char *base; size_t len; } iov[2] =
+            {{"ab", 2}, {"cde", 3}};
+        long wv = lp_shim(1, (long)(uintptr_t)iov, 2, 0, 0, 0, 66);
+        CHECK(wv == 5, "shim writev returns total bytes");
+        long ma = lp_shim(0, 0, 0, 0, 0, 0, 233);
+        CHECK(ma == 0, "shim madvise returns 0");
+    }
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
 }
