@@ -15,6 +15,7 @@
 
 #ifdef __APPLE__
 #include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
 #ifndef MAP_JIT
 #define MAP_JIT 0x0800
 #endif
@@ -450,7 +451,7 @@ lp_result lp_run_guest(const char *elf_path) {
 
 #ifdef __APPLE__
     lp_jit_write_protect(1); /* executable, not writable */
-    __builtin___clear_cache((char *)region, (char *)region + region_sz);
+    sys_icache_invalidate(region, region_sz);
 #endif
 
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
