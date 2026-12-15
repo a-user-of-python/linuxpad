@@ -247,7 +247,7 @@ static void guest_signal_handler(int sig) {
 
 /* Implemented in shim_asm.S (arm64). On other hosts (unit tests) the
  * guest is never entered; these are only referenced on arm64. */
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
 extern void lp_shim_entry(void);
 extern void lp_enter_guest(void *entry, void *stack_top);
 #endif
@@ -371,7 +371,7 @@ lp_result lp_run_guest(const char *elf_path) {
             sw[2] = 0xd61f0200u; /* br x16 */
             uint64_t ret_addr = site + 4;
             uint64_t entry_addr = 0;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
             entry_addr = (uint64_t)(uintptr_t)&lp_shim_entry;
 #endif
             memcpy(stub + 12, &ret_addr, 8);
@@ -439,7 +439,7 @@ lp_result lp_run_guest(const char *elf_path) {
     __builtin___clear_cache((char *)region, (char *)region + region_sz);
 #endif
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
     struct sigaction sa, old_ill, old_segv, old_bus;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = guest_signal_handler;
