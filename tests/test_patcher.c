@@ -127,8 +127,49 @@ int main(int argc, char **argv) {
         /* str x1, [x2, x11] register offset */
         r.x[11] = 0x40;
         uint32_t strreg = 0xf8206800u | (11u << 16) | (2u << 5) | 1u;
+        memset(backing + 0x240, 0, 8);
         CHECK(lp_emulate_fault(strreg, &r, rx, sizeof backing, delta) == 1,
               "emulate str register offset");
+        memcpy(&stored, backing + 0x240, 8);
+        CHECK(stored == 0x1122334455667788ull,
+              "str register offset (odd Rm) wrote value, not LSE RMW");
+        /* v0.2.1 regression: Rt=31 is xzr/wzr (zero), NOT sp. ld.so
+         * zeroes rtld/malloc globals with str/stp xzr; the emulator
+         * wrote the guest stack pointer instead, corrupting state. */
+        r.sp = 0x11508f9b0ull; r.x[2] = rx + 0x200;
+        memset(backing + 0x210, 0xff, 32);
+        uint32_t str_xzr = 0xf9000000u | (2u << 10) | (2u << 5) | 31u;
+        CHECK(lp_emulate_fault(str_xzr, &r, rx, sizeof backing, delta) == 1,
+              "emulate str xzr,[x2,#16]");
+        memcpy(&stored, backing + 0x210, 8);
+        CHECK(stored == 0, "str xzr wrote zero, not sp");
+        uint32_t str_wzr = 0xb9000000u | (4u << 10) | (2u << 5) | 31u;
+        CHECK(lp_emulate_fault(str_wzr, &r, rx, sizeof backing, delta) == 1,
+              "emulate str wzr,[x2,#16]");
+        memcpy(&stored, backing + 0x210, 8);
+        CHECK((stored & 0xffffffffull) == 0, "str wzr wrote zero, not sp");
+        memset(backing + 0x230, 0xff, 16);
+        uint32_t stp_xzr = 0xa9000000u | ((0x30u / 8) << 15) | (31u << 10) | (2u << 5) | 31u;
+        CHECK(lp_emulate_fault(stp_xzr, &r, rx, sizeof backing, delta) == 1,
+              "emulate stp xzr,xzr,[x2,#0x30]");
+        uint64_t pair0, pair1;
+        memcpy(&pair0, backing + 0x230, 8); memcpy(&pair1, backing + 0x238, 8);
+        CHECK(pair0 == 0 && pair1 == 0, "stp xzr,xzr wrote zeros, not sp");
+        /* register offset Rm=31 is xzr: str x1,[x2,xzr] -> [x2] */
+        memset(backing + 0x200, 0, 8);
+        uint32_t str_reg_xzr = 0xf8206800u | (31u << 16) | (2u << 5) | 1u;
+        CHECK(lp_emulate_fault(str_reg_xzr, &r, rx, sizeof backing, delta) == 1,
+              "emulate str x1,[x2,xzr]");
+        memcpy(&stored, backing + 0x200, 8);
+        CHECK(stored == 0x1122334455667788ull,
+              "register-offset xzr added zero, not sp");
+        /* stxr w12, xzr, [x2] : size=3,exclusive store,Rs=12,Rn=2,Rt=31 */
+        memset(backing + 0x200, 0xff, 8);
+        uint32_t stxr_xzr = 0xc8007c00u | (12u << 16) | (2u << 5) | 31u;
+        CHECK(lp_emulate_fault(stxr_xzr, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[12] == 0, "emulate stxr w12,xzr,[x2] succeeds");
+        memcpy(&stored, backing + 0x200, 8);
+        CHECK(stored == 0, "stxr xzr wrote zero, not sp");
         /* out-of-region and unsupported forms are refused, not faked */
         r.x[2] = rx + 0x8000;
         CHECK(lp_emulate_fault(strx, &r, rx, sizeof backing, delta) == 0,

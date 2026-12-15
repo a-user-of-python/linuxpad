@@ -277,6 +277,13 @@ uint32_t lp_encode_b(uint64_t from, uint64_t to) {
  * common load/store forms are decoded; anything else is reported
  * plainly with pc/instruction/fault address, never silently skipped. */
 static uint64_t lp_reg(lp_regs *r, int n) { return n == 31 ? r->sp : r->x[n]; }
+/* Data-source register: Rt/Rm/Rs=31 is xzr/wzr (zero), NOT sp. Only the
+ * base register Rn=31 means sp. v0.2 bug: lp_ls_single stored lp_reg(rt)
+ * so every `str xzr,[global]` that faulted on the RX region wrote the
+ * guest stack pointer into ld.so/glibc globals instead of zero (194 such
+ * stores in ld.so alone), corrupting rtld/malloc state before the first
+ * brk could grow the heap. */
+static uint64_t lp_reg_src(lp_regs *r, int n) { return n == 31 ? 0 : r->x[n]; }
 static void lp_set_reg(lp_regs *r, int n, uint64_t v) {
     if (n == 31) r->sp = v; else r->x[n] = v;
 }
@@ -316,7 +323,7 @@ static int lp_ls_single(lp_regs *r, int size_log2, int opc, int fp,
         return 1;
     }
     if (opc == 0) {
-        uint64_t v = lp_reg(r, rt);
+        uint64_t v = lp_reg_src(r, rt);
         return lp_alias_access(addr, size, 0, &v, rx_base, rx_size, delta);
     }
     uint64_t v = 0;
@@ -360,7 +367,7 @@ static int lp_emulate_atomic(uint32_t instr, lp_regs *r,
         if (!o2 && !o1) {           /* ldxr/ldaxr, stxr/stlxr */
             if (L) return lp_ls_single(r, size_log2, 1, 0, addr, rt,
                                        rx_base, rx_size, delta);
-            uint64_t v = lp_reg(r, rt);
+            uint64_t v = lp_reg_src(r, rt);
             if (!lp_alias_access(addr, size, 0, &v, rx_base, rx_size, delta))
                 return 0;
             if (rs != 31) r->x[rs] = 0; /* exclusive store always succeeds */
@@ -374,7 +381,7 @@ static int lp_emulate_atomic(uint32_t instr, lp_regs *r,
                        lp_ls_single(r, size_log2, 1, 0, addr + (uint64_t)size,
                                     rt2, rx_base, rx_size, delta);
             }
-            uint64_t v1 = lp_reg(r, rt), v2 = lp_reg(r, rt2);
+            uint64_t v1 = lp_reg_src(r, rt), v2 = lp_reg_src(r, rt2);
             if (!lp_alias_access(addr, size, 0, &v1, rx_base, rx_size, delta) ||
                 !lp_alias_access(addr + (uint64_t)size, size, 0, &v2,
                                  rx_base, rx_size, delta))
@@ -395,7 +402,7 @@ static int lp_emulate_atomic(uint32_t instr, lp_regs *r,
             return 0;
         uint64_t expected = (rs == 31 ? 0 : r->x[rs]) & mask;
         if (old == expected) {
-            uint64_t nv = lp_reg(r, rt) & mask;
+            uint64_t nv = lp_reg_src(r, rt) & mask;
             if (!lp_alias_access(addr, size, 0, &nv, rx_base, rx_size, delta))
                 return 0;
         }
@@ -407,7 +414,12 @@ static int lp_emulate_atomic(uint32_t instr, lp_regs *r,
      * 2 eor, 3 set, 4 smax, 5 smin, 6 umax, 7 umin, 8 swp.
      * Rt=31 is the store-only form (stadd etc.). HWCAP omits ATOMICS
      * so glibc normally picks LL/SC; supported anyway. */
-    if (((instr >> 24) & 0x3f) == 0x38 && ((instr >> 21) & 1)) {
+    /* bits11-10 must be 00: register-offset load/store shares the
+     * 111000 prefix and has bits11-10=10, and an odd Rm sets bit21;
+     * without this check `str x1,[x2,x11]` was misdecoded as an LSE
+     * RMW and wrote the wrong value to the wrong address. */
+    if (((instr >> 24) & 0x3f) == 0x38 && ((instr >> 21) & 1) &&
+        ((instr >> 10) & 3) == 0) {
         int rs = (instr >> 16) & 31;
         int opc = (instr >> 12) & 0xf;
         if (opc > 8) return 0;
@@ -504,10 +516,10 @@ int lp_emulate_fault(uint32_t instr, lp_regs *r,
         int shift = ((instr >> 12) & 1) ? sl : 0;
         uint64_t off;
         switch (option) {
-        case 2: off = (uint64_t)(uint32_t)r->x[rm] << shift; break;      /* UXTW */
-        case 3: off = r->x[rm] << shift; break;                          /* LSL/UXTX */
-        case 6: off = (uint64_t)lp_sext(r->x[rm], 32) << shift; break;   /* SXTW */
-        case 7: off = (uint64_t)((int64_t)r->x[rm] << shift); break;     /* SXTX */
+        case 2: off = (uint64_t)(uint32_t)lp_reg_src(r, rm) << shift; break;      /* UXTW */
+        case 3: off = lp_reg_src(r, rm) << shift; break;                          /* LSL/UXTX */
+        case 6: off = (uint64_t)lp_sext(lp_reg_src(r, rm), 32) << shift; break;   /* SXTW */
+        case 7: off = (uint64_t)((int64_t)lp_reg_src(r, rm) << shift); break;     /* SXTX */
         default: return 0;
         }
         uint64_t addr = lp_reg(r, rn) + off;
@@ -1676,7 +1688,9 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         break;
     }
     if (g_log.len < 65536)
-        sb_printf(&g_log, "%s(%ld) = %ld\n", sys_name(nr), nr, ret);
+        sb_printf(&g_log, "%s(%ld) a0=0x%lx a1=0x%lx a2=0x%lx = %ld\n",
+                  sys_name(nr), nr, (unsigned long)a0,
+                  (unsigned long)a1, (unsigned long)a2, ret);
     else if (g_log.len < 65600)
         sb_put(&g_log, "... syscall log truncated ...\n", 31);
     return ret;
@@ -1802,12 +1816,22 @@ static uintptr_t g_last_fault_pc;
 /* Non-static: entered via _lp_signal_entry (shim_asm.S), which swaps
  * x18 to the host value first — Fedora guest code allocates x18, host
  * C must not run with a guest x18. */
+static volatile sig_atomic_t g_in_handler;
 void lp_guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
     if (!g_guest_active) {
         signal(sig, SIG_DFL);
         raise(sig);
         return;
     }
+    if (g_in_handler) {
+        /* Fault inside the handler itself (or a second trap while
+         * emulating): do not recurse until the app dies (v0.2 second
+         * ls run crashed to home screen). Report as a guest trap. */
+        g_guest_signal = sig;
+        g_in_handler = 0;
+        siglongjmp(g_exit_jmp, 3);
+    }
+    g_in_handler = 1;
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
     /* Record breadcrumbs for every guest trap first, wherever it hit. */
     if (info) g_last_fault_addr = (uintptr_t)info->si_addr;
@@ -1865,6 +1889,7 @@ void lp_guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
                 uc->uc_mcontext->__ss.__pc = regs.pc + 4;
                 memcpy(uc->uc_mcontext->__ns.__v, regs.v, sizeof regs.v);
                 g_emulated_faults++;
+                g_in_handler = 0;
                 return;
             }
             g_last_fault_addr = addr;
@@ -1876,6 +1901,7 @@ void lp_guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
     (void)info; (void)uctx;
 #endif
     g_guest_signal = sig;
+    g_in_handler = 0;
     siglongjmp(g_exit_jmp, 3);
 }
 
@@ -1884,6 +1910,21 @@ void lp_guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
 extern void lp_signal_entry(int sig, siginfo_t *info, void *uctx);
 #endif
 static void lp_install_guest_handlers(struct sigaction olds[4]) {
+    /* Run the handler on a dedicated host altstack, never the guest
+     * stack: guest sp may be near its limit or corrupted, and handler
+     * frames on it would fault recursively. Installed once. */
+    static unsigned char *altstack_mem;
+    if (!altstack_mem) {
+        altstack_mem = mmap(NULL, 256u << 10, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (altstack_mem != MAP_FAILED) {
+            stack_t ss;
+            memset(&ss, 0, sizeof ss);
+            ss.ss_sp = altstack_mem;
+            ss.ss_size = 256u << 10;
+            sigaltstack(&ss, NULL);
+        } else altstack_mem = NULL;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
@@ -1891,7 +1932,7 @@ static void lp_install_guest_handlers(struct sigaction olds[4]) {
 #else
     sa.sa_sigaction = lp_guest_signal_handler;
 #endif
-    sa.sa_flags = SA_SIGINFO;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGILL, &sa, &olds[0]);
     sigaction(SIGSEGV, &sa, &olds[1]);
@@ -2160,7 +2201,13 @@ static void lp_reset_run_state(void) {
     g_guest_tpidr = 0; g_tpidr_sites = 0; g_last_fault_tpidr_raw = 0;
     g_arena_off = 0; g_tramp_off = 0;
     g_patched_svc = 0; g_patched_tpidr = 0; g_patched_sysreg = 0;
+    /* Unmap host anonymous mappings handed to the previous run so a
+     * second command cannot observe stale guest memory or leak maps
+     * until the tracking table fills. */
+    for (int i = 0; i < g_host_maps_n; i++)
+        munmap((void *)g_host_maps[i].addr, g_host_maps[i].len);
     g_host_maps_n = 0;
+    g_guest_active = 0;
     lp_fds_reset();
     snprintf(g_cwd, sizeof g_cwd, "/");
     g_guest_exe[0] = 0;
@@ -2240,6 +2287,11 @@ static int lp_heap_reset(char *err, size_t errlen) {
         snprintf(err, errlen, "heap mmap failed: %s", strerror(errno));
         return -1;
     }
+    /* Zero the whole heap every run: glibc malloc reads chunk headers
+     * from brk memory, and a second command in the same launch must
+     * not inherit the previous run's heap metadata (v0.2 second-run
+     * crash suspect). */
+    memset(heap, 0, 64u << 20);
     g_heap_base = (uintptr_t)heap;
     g_heap_end = g_heap_base + (64u << 20);
     g_brk = g_heap_base;

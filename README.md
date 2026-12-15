@@ -49,7 +49,15 @@ command buffers, host replays them through MoltenVK/Metal
 - **Gate 1 PASSED on device (2026-12-15, v0.1.3)**: guest median
   0.127s vs native 0.245s (different compiler flags; the point is no
   emulation tax), checksums matched, clean exit.
-- **Gate 2 (v0.2, awaiting device verdict)** — dynamic glibc
+- **Gate 2 (v0.2.1, awaiting device verdict)** — v0.2 died in ld.so
+  (`_dl_add_to_namespace_list`, NULL map, 1 brk syscall): the fault
+  emulator stored the guest stack pointer for `str/stp xzr` (Rt=31 is
+  xzr, not sp; only Rn=31 is sp), corrupting rtld/malloc globals it
+  was zeroing, and misdecoded register-offset stores with odd Rm as
+  LSE atomics. Both fixed with host regression tests; heap is zeroed
+  and host mappings unmapped per run, signal handler runs on an
+  altstack with a re-entry guard (second `ls /` crashed the app).
+  Original Gate 2: — dynamic glibc
   coreutils: real Fedora 44 aarch64 ls/cat/echo/uname/env/id/wc/head/
   sort/pwd/true from an embedded rootfs slice (`rootfs/`, provenance
   in `rootfs/README.md`). The loader loads the main image + ld.so
@@ -114,7 +122,7 @@ unknown syscalls return `-ENOSYS` and are logged, never faked;
 
 GitHub Actions (`macos-26`, standard free runner) builds an unsigned IPA:
 host tests → guest/rootfs ELF verification → arm64 app build → ad-hoc
-sign with entitlements → `LinuxPad v0.2.ipa` artifact. Sideload it, tap
+sign with entitlements → `LinuxPad v0.2.1.ipa` artifact. Sideload it, tap
 **Request JIT from StikDebug** (approve there) or launch it from
 StikDebug's JIT tab with universal.js, confirm CS_DEBUGGED in the
 diagnostics, then tap **Run all Gate 2 commands** (or **Run Gate 1
