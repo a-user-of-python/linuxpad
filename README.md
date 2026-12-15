@@ -5,9 +5,19 @@ observation: Fedora aarch64 code is already native Apple-silicon
 instructions. There is nothing to recompile and nothing to emulate. The
 work is making Linux-ABI code survive inside an iOS process:
 
-1. **Executable mapping** — guest code mapped into JIT memory
-   (`MAP_JIT`, W^X toggling). Needs JIT enabled (StikDebug); without it
-   the app says so plainly instead of falling back to an interpreter.
+1. **Executable mapping** — on TXM/SPTM iOS devices (iPad M3, iOS 26/27)
+   `MAP_JIT` always returns EPERM for sideloaded apps (`allow-jit` is a
+   macOS Hardened Runtime entitlement; it does not grant MAP_JIT on
+   iOS). v0.1 failed on device for exactly this reason. v0.1.1 uses the
+   StikDebug TXM protocol: the app asks the attached debugger
+   (universal.js, via `brk #0xf00d`) to prepare an RX region, writes
+   the guest through a writable `vm_remap` alias, executes through the
+   RX address, detaches, and caches the region across runs. Guest
+   loads/stores faulting on the RX region (`.data`/`.bss`) are emulated
+   through the alias. MAP_JIT and pre-TXM mprotect paths remain as
+   fallbacks. The app shows csops/entitlement diagnostics on screen and
+   can request JIT from StikDebug via its URL scheme. Without JIT it
+   says so plainly instead of falling back to an interpreter.
 2. **Syscalls** — every Linux `svc #0` site is patched ahead of time to
    branch (via a per-site trampoline with absolute-address literals) into
    a syscall shim. No signal trapping on the hot path.
@@ -23,7 +33,7 @@ command buffers, host replays them through MoltenVK/Metal
 
 ## Gates (kill criteria included)
 
-- **Gate 1 (this release, v0.1)** — static musl hello + compute loop,
+- **Gate 1 (v0.1.1; v0.1 failed on device: MAP_JIT EPERM under TXM)** — static musl hello + compute loop,
   svc-patched, JIT-mapped, measured vs the identical compute compiled
   into the app, median of 3, same session. Pass: guest within ~15% of
   native on compute, clean exit, checksums match. Kill/pause: JIT
@@ -47,8 +57,8 @@ command buffers, host replays them through MoltenVK/Metal
   exercises it (musl TLS init + stack canary) and reports traps plainly
   instead of crashing, but the device verdict is the verdict.
 
-Known Gate 1 simplifications, stated plainly: `mprotect` reports success
-without changing protections (guest region is already RWX under MAP_JIT);
+Known Gate 1 simplifications, stated plainly: guest `mprotect` reports
+success without changing protections;
 unknown syscalls return `-ENOSYS` and are logged, never faked;
 `getpid`/`gettid` return 1; stdout/stderr are captured to the screen.
 
@@ -67,8 +77,10 @@ unknown syscalls return `-ENOSYS` and are logged, never faked;
 
 GitHub Actions (`macos-26`, standard free runner) builds an unsigned IPA:
 host tests → guest ELF verification → arm64 app build → ad-hoc sign with
-entitlements → `LinuxPad v0.1.ipa` artifact. Sideload it, enable JIT via
-StikDebug, tap **Run Gate 1 test**.
+entitlements → `LinuxPad v0.1.1.ipa` artifact. Sideload it, tap **Request JIT
+from StikDebug** (approve there) or launch it from StikDebug's JIT tab
+with universal.js, confirm CS_DEBUGGED in the diagnostics, then tap
+**Run Gate 1 test**.
 
 ## Licensing
 
