@@ -314,8 +314,8 @@ struct ContentView: View {
             var results: [Gate2Result] = []
             for cmd in commands {
                 var res = Gate2Result(label: cmd.label)
-                let cArgv: [UnsafeMutablePointer<CChar>?] =
-                    cmd.argv.map { strdup($0) }
+                let cArgv: [UnsafePointer<CChar>?] =
+                    cmd.argv.map { UnsafePointer(strdup($0)) }
                 var r = rootfs.withCString { rootPtr in
                     cmd.guestPath.withCString { guestPtr in
                         cArgv.withUnsafeBufferPointer { buf in
@@ -325,7 +325,7 @@ struct ContentView: View {
                         }
                     }
                 }
-                cArgv.forEach { free($0) }
+                cArgv.forEach { free(UnsafeMutableRawPointer(mutating: $0)) }
                 res.ok = r.ok != 0
                 res.exitCode = Int(r.exit_code)
                 res.seconds = r.seconds
