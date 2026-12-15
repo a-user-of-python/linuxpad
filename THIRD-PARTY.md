@@ -27,3 +27,16 @@ used under the MIT license:
 > SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Source: https://musl.libc.org
+
+## Fedora 44 userspace slice (Gate 2, `rootfs/`)
+
+Unmodified aarch64 binaries extracted from official Fedora 44 RPMs
+(coreutils 9.10, glibc 2.43, libselinux 3.10, libcap 2.77,
+pcre2 10.47). Provenance, RPM hashes, and per-package licenses are in
+`rootfs/README.md`; license texts ship in
+`rootfs/usr/share/licenses/`. In short: GNU coreutils is
+GPL-3.0-or-later, glibc is LGPL-2.1-or-later (with GPL parts),
+libselinux is public domain, libcap is BSD/GPL dual, PCRE2 is
+BSD-3-Clause with exception. Corresponding source: Fedora source
+RPMs and the upstream projects. These binaries are not covered by
+LinuxPad's own all-rights-reserved license.

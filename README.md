@@ -46,9 +46,27 @@ command buffers, host replays them through MoltenVK/Metal
   native on compute, clean exit, checksums match. Kill/pause: JIT
   mapping refused, patching corrupts the binary, or compute is nowhere
   near native.
-- **Gate 2** — dynamic glibc coreutils: Fedora's ld.so + libc + one
-  coreutil. Tests TLS (TPIDR_EL0), stack canary, HWCAP, relocations,
-  IFUNCs.
+- **Gate 1 PASSED on device (2026-12-15, v0.1.3)**: guest median
+  0.127s vs native 0.245s (different compiler flags; the point is no
+  emulation tax), checksums matched, clean exit.
+- **Gate 2 (v0.2, awaiting device verdict)** — dynamic glibc
+  coreutils: real Fedora 44 aarch64 ls/cat/echo/uname/env/id/wc/head/
+  sort/pwd/true from an embedded rootfs slice (`rootfs/`, provenance
+  in `rootfs/README.md`). The loader loads the main image + ld.so
+  (PT_INTERP) into a 12MB arena inside the executable region; ld.so
+  loads libraries itself through the shim, and every file-backed
+  PROT_EXEC mapping is svc/TPIDR-patched before the shim returns.
+  Guest file I/O is a read-only virtual FS over the slice
+  (openat/read/getdents64/newfstatat/statx/...). Fedora code
+  allocates x18 freely, so shim/signal entry swaps x18 host<->guest;
+  mrs MIDR_EL1/GCSPR_EL0/POR_EL0 sites (trap at EL0 on iOS) are
+  patched to `mov Xt,#0`. AT_HWCAP advertises only FP/ASIMD/AES/SHA/
+  CRC32 so glibc IFUNCs pick LL/SC atomics (fault-emulated) and plain
+  NEON string routines. Known simplifications: clone/clone3 ENOSYS
+  (sort runs --parallel=1), futex single-threaded semantics, mprotect
+  on arena pages is a no-op (RELRO), guest munmap of arena memory is
+  a no-op reclaimed per command, no signal delivery (fatal
+  self-signals exit 128+sig), rootfs read-only (writes EROFS).
 - **Gate 3** — bash + fork/pipelines: tests the fake-process model where
   it is weakest. Only after Gate 3 does "Fedora userspace" mean
   anything, and only then compare against LinuxRunner with JIT on the
@@ -88,20 +106,26 @@ unknown syscalls return `-ENOSYS` and are logged, never faked;
 - `app/` — SwiftUI shell, ELF loader + syscall shim (`loader.c`), asm
   shim/guest entry (`shim_asm.S`), Info.plist, entitlements
   (allow-jit, increased-memory-limit).
+- `rootfs/` — Gate 2 Fedora 44 aarch64 slice (see `rootfs/README.md`).
 - `tests/` — host unit tests for the svc scanner, branch encoder, shim
   dispatch, and guest ELF shape. Host tests are not device verification.
 
 ## Build
 
 GitHub Actions (`macos-26`, standard free runner) builds an unsigned IPA:
-host tests → guest ELF verification → arm64 app build → ad-hoc sign with
-entitlements → `LinuxPad v0.1.3.ipa` artifact. Sideload it, tap **Request JIT
-from StikDebug** (approve there) or launch it from StikDebug's JIT tab
-with universal.js, confirm CS_DEBUGGED in the diagnostics, then tap
-**Run Gate 1 test**.
+host tests → guest/rootfs ELF verification → arm64 app build → ad-hoc
+sign with entitlements → `LinuxPad v0.2.ipa` artifact. Sideload it, tap
+**Request JIT from StikDebug** (approve there) or launch it from
+StikDebug's JIT tab with universal.js, confirm CS_DEBUGGED in the
+diagnostics, then tap **Run all Gate 2 commands** (or **Run Gate 1
+test** for the bench). Note: Gate 2 needs a 14MB executable region; if
+Gate 1 ran first in the same launch, tap Request JIT again before
+Gate 2 so a bigger region can be prepared.
 
 ## Licensing
 
 LinuxPad's own code: all rights reserved, viewing only, no use without
 written permission. The guest binary statically links musl libc (MIT
-license; see `THIRD-PARTY.md`).
+license; see `THIRD-PARTY.md`). The `rootfs/` slice is unmodified
+Fedora binaries under their own licenses (coreutils GPL-3.0-or-later,
+glibc LGPL, etc.; see `rootfs/README.md`).

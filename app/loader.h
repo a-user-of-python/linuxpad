@@ -44,6 +44,36 @@ typedef struct {
  * error says exactly what failed (e.g. JIT mapping refused). */
 lp_result lp_run_guest(const char *elf_path);
 
+/* Gate 2: run a dynamic glibc aarch64 binary from the embedded Fedora
+ * rootfs slice. rootfs_path is the host path of the rootfs directory in
+ * the app bundle; guest_path is the Linux path (e.g. "/usr/bin/ls");
+ * argv is the full guest argv (argv[0] included). The loader loads the
+ * main image + its PT_INTERP interpreter (ld.so) into the executable
+ * region arena, patches svc/TPIDR sites in both, and ld.so then loads
+ * libraries itself through the shim: file-backed PROT_EXEC mappings
+ * land in the arena and are svc/TPIDR-patched before the shim returns.
+ * Guest file I/O goes through a virtual FS rooted at rootfs_path
+ * (read-only). Same never-fabricate rule as lp_run_guest. */
+lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
+                         const char *const *argv, int argc);
+
+/* Virtual FS (host-testable): set the host root directory, then
+ * translate a guest path (absolute, or relative to the guest cwd) to a
+ * host path. Handles /lib64 -> /usr/lib64, /lib -> /usr/lib, /bin ->
+ * /usr/bin style fallbacks, and lexical "." / ".." resolution that
+ * cannot escape the root. Returns 0 on success (out filled; the file
+ * may or may not exist), -1 if the path is invalid. */
+void lp_vfs_set_root(const char *root);
+int lp_vfs_translate(const char *guest_path, char *out, size_t outlen);
+/* Normalize a guest path against the guest cwd into an absolute guest
+ * path (lexical, no symlink resolution). Returns 0 on success. */
+int lp_vfs_normalize(const char *guest_path, char *out, size_t outlen);
+/* Encode one linux_dirent64 record into buf; returns record length
+ * (8-aligned) or 0 if it does not fit in cap. Host-testable. */
+size_t lp_encode_dirent64(unsigned char *buf, size_t cap, uint64_t ino,
+                          uint64_t off, unsigned char type,
+                          const char *name);
+
 /* Native baseline: identical bench code compiled into the app. */
 uint64_t lp_native_bench(void);
 
@@ -78,6 +108,11 @@ int lp_build_trampoline(unsigned char *stub, uint64_t ret_addr,
 #define LP_MSR_TPIDR_BASE 0xd51bd040u
 #define LP_TPIDR_TRAMP_SZ 48u
 int lp_is_tpidr(uint32_t instr); /* 1=mrs, 2=msr, 0=neither */
+/* Gate 2: system registers glibc/ld.so read that trap at EL0 on iOS
+ * (MIDR_EL1 in init_cpu_features, GCSPR_EL0 shadow-stack, POR_EL0).
+ * If instr is one of those mrs/msr sites, write the replacement
+ * (mov Xt,#0 for mrs, nop for msr POR) to *out and return 1. */
+int lp_patch_sysreg(uint32_t instr, uint32_t *out);
 int lp_build_tpidr_trampoline(unsigned char *stub, uint64_t stub_rx,
                               uint64_t ret_addr, uint64_t cell_addr,
                               uint32_t instr);

@@ -4,7 +4,9 @@ import UIKit
 
 // Gate 1: run a static musl aarch64 ELF natively (JIT-mapped, svc-patched)
 // vs the identical compute compiled into the app. Median of 3 each,
-// alternating. No fabricated numbers: failures are shown as failures.
+// alternating. Gate 2: run real Fedora 44 aarch64 coreutils (dynamic
+// glibc, ld.so loads libraries through the shim) from the embedded
+// rootfs slice. No fabricated numbers: failures are shown as failures.
 
 struct RunOutcome {
     var guestTimes: [Double] = []
@@ -21,6 +23,59 @@ struct RunOutcome {
     var emulatedFaults: Int = 0
 }
 
+struct Gate2Command: Identifiable {
+    let id = UUID()
+    let label: String
+    let guestPath: String
+    let argv: [String]
+}
+
+struct Gate2Result: Identifiable {
+    let id = UUID()
+    var label: String = ""
+    var ok: Bool = false
+    var exitCode: Int = 0
+    var output: String = ""
+    var error: String = ""
+    var smoke: String = ""
+    var breadcrumbs: String = ""
+    var syscallLog: String = ""
+    var seconds: Double = 0
+}
+
+let gate2Commands: [Gate2Command] = [
+    Gate2Command(label: "ls /", guestPath: "/usr/bin/ls",
+                 argv: ["/usr/bin/ls", "/"]),
+    Gate2Command(label: "ls /usr/bin", guestPath: "/usr/bin/ls",
+                 argv: ["/usr/bin/ls", "/usr/bin"]),
+    Gate2Command(label: "cat /etc/os-release", guestPath: "/usr/bin/cat",
+                 argv: ["/usr/bin/cat", "/etc/os-release"]),
+    Gate2Command(label: "uname -a", guestPath: "/usr/bin/uname",
+                 argv: ["/usr/bin/uname", "-a"]),
+    Gate2Command(label: "echo hello from Fedora coreutils",
+                 guestPath: "/usr/bin/echo",
+                 argv: ["/usr/bin/echo", "hello", "from", "Fedora", "coreutils"]),
+    Gate2Command(label: "env", guestPath: "/usr/bin/env",
+                 argv: ["/usr/bin/env"]),
+    Gate2Command(label: "id", guestPath: "/usr/bin/id",
+                 argv: ["/usr/bin/id"]),
+    Gate2Command(label: "pwd", guestPath: "/usr/bin/pwd",
+                 argv: ["/usr/bin/pwd"]),
+    Gate2Command(label: "wc /etc/os-release", guestPath: "/usr/bin/wc",
+                 argv: ["/usr/bin/wc", "/etc/os-release"]),
+    Gate2Command(label: "head -n 3 /etc/os-release",
+                 guestPath: "/usr/bin/head",
+                 argv: ["/usr/bin/head", "-n", "3", "/etc/os-release"]),
+    // --parallel=1: clone/pthread is Gate 3; single-threaded sort is
+    // still the real Fedora binary doing real work.
+    Gate2Command(label: "sort --parallel=1 /usr/share/linuxpad/hello.txt",
+                 guestPath: "/usr/bin/sort",
+                 argv: ["/usr/bin/sort", "--parallel=1",
+                        "/usr/share/linuxpad/hello.txt"]),
+    Gate2Command(label: "true", guestPath: "/usr/bin/true",
+                 argv: ["/usr/bin/true"]),
+]
+
 func median(_ xs: [Double]) -> Double {
     let s = xs.sorted()
     return s.isEmpty ? 0 : s[s.count / 2]
@@ -31,6 +86,8 @@ struct ContentView: View {
     @State private var outcome: RunOutcome? = nil
     @State private var diagnostics: String = ""
     @State private var jitNote: String = ""
+    @State private var gate2Results: [Gate2Result] = []
+    @State private var gate2Running = false
 
     func refreshDiagnostics() {
         var buf = [CChar](repeating: 0, count: 1024)
@@ -62,9 +119,9 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Text("LinuxPad — Gate 1")
+                Text("LinuxPad — Gate 2")
                     .font(.largeTitle).bold()
-                Text("Static musl aarch64 guest, run as native code in JIT memory with svc sites patched to a syscall shim, vs the identical compute compiled into this app. Median of 3 runs each, alternating.")
+                Text("Gate 2: real Fedora 44 aarch64 coreutils (dynamic glibc) running natively in JIT memory. ld.so loads libc and friends through the syscall shim; files come from the embedded rootfs slice. Gate 1 (static musl bench) is below.")
                     .font(.body)
 
                 Button(running ? "Running…" : "Run Gate 1 test") {
@@ -89,6 +146,45 @@ struct ContentView: View {
                         .textSelection(.enabled)
                 }
 
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Gate 2 commands").font(.title2).bold()
+                    Button(gate2Running ? "Running…" : "Run all Gate 2 commands") {
+                        runGate2(gate2Commands)
+                    }
+                    .font(.title3).bold()
+                    .disabled(gate2Running || running)
+                    ForEach(gate2Commands) { cmd in
+                        Button(cmd.label) { runGate2([cmd]) }
+                            .font(.body.monospaced())
+                            .disabled(gate2Running || running)
+                    }
+                    ForEach(gate2Results) { res in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("$ \(res.label)")
+                                .font(.headline.monospaced())
+                            if res.ok {
+                                Text("exit \(res.exitCode) in \(String(format: "%.3f", res.seconds)) s")
+                                    .font(.body)
+                            } else {
+                                Text("FAILED: \(res.error)").font(.body)
+                            }
+                            if !res.output.isEmpty {
+                                Text(res.output)
+                                    .font(.callout.monospaced())
+                                    .textSelection(.enabled)
+                            }
+                            section("Smoke", res.smoke)
+                            section("Breadcrumbs", res.breadcrumbs)
+                            DisclosureGroup("Syscall log") {
+                                Text(res.syscallLog)
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                }
+
+                Text("Gate 1").font(.title2).bold()
                 if let o = outcome {
                     if !o.error.isEmpty {
                         Text("Guest did not run")
@@ -200,6 +296,60 @@ struct ContentView: View {
                 free(r.output); free(r.syscall_log)
             }
             DispatchQueue.main.async { outcome = o; running = false; refreshDiagnostics() }
+        }
+    }
+
+    func runGate2(_ commands: [Gate2Command]) {
+        gate2Running = true
+        gate2Results = []
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let rootfs = Bundle.main.path(forResource: "rootfs", ofType: nil) else {
+                DispatchQueue.main.async {
+                    gate2Results = [Gate2Result(label: "rootfs",
+                        error: "rootfs slice missing from app bundle.")]
+                    gate2Running = false
+                }
+                return
+            }
+            var results: [Gate2Result] = []
+            for cmd in commands {
+                var res = Gate2Result(label: cmd.label)
+                let cArgv: [UnsafeMutablePointer<CChar>?] =
+                    cmd.argv.map { strdup($0) }
+                var r = rootfs.withCString { rootPtr in
+                    cmd.guestPath.withCString { guestPtr in
+                        cArgv.withUnsafeBufferPointer { buf in
+                            lp_run_command(rootPtr, guestPtr,
+                                           buf.baseAddress,
+                                           Int32(cmd.argv.count))
+                        }
+                    }
+                }
+                cArgv.forEach { free($0) }
+                res.ok = r.ok != 0
+                res.exitCode = Int(r.exit_code)
+                res.seconds = r.seconds
+                res.output = String(cString: r.output)
+                res.syscallLog = String(cString: r.syscall_log)
+                res.error = withUnsafeBytes(of: &r.error) { raw in
+                    String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                res.smoke = withUnsafeBytes(of: &r.smoke) { raw in
+                    String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                res.breadcrumbs = withUnsafeBytes(of: &r.breadcrumbs) { raw in
+                    String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                free(r.output); free(r.syscall_log)
+                results.append(res)
+                let snapshot = results
+                DispatchQueue.main.async { gate2Results = snapshot }
+                if !res.ok { break }
+            }
+            DispatchQueue.main.async {
+                gate2Running = false
+                refreshDiagnostics()
+            }
         }
     }
 }

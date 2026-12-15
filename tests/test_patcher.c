@@ -1,4 +1,4 @@
-/* Host unit tests for Gate 1 patcher + shim dispatch.
+/* Host unit tests for Gate 1+2 patcher, shim dispatch, VFS, decoder.
  * Runs on any host (x86_64 Linux CI/dev): does NOT enter guest code.
  * Usage: test_patcher path/to/guest.elf */
 #include "../app/loader.h"
@@ -209,6 +209,217 @@ int main(int argc, char **argv) {
         CHECK(wv == 5, "shim writev returns total bytes");
         long ma = lp_shim(0, 0, 0, 0, 0, 0, 233);
         CHECK(ma == 0, "shim madvise returns 0");
+    }
+
+    /* Gate 2: VFS translation + normalization (rootfs passed as argv[2],
+     * or a synthetic root when absent). */
+    {
+        const char *root = argc > 2 ? argv[2] : "rootfs";
+        lp_vfs_set_root(root);
+        char out[1200], norm[1024];
+        CHECK(lp_vfs_normalize("/usr/../etc/os-release", norm, sizeof norm) == 0 &&
+              strcmp(norm, "/etc/os-release") == 0,
+              "vfs normalize resolves .. lexically");
+        CHECK(lp_vfs_normalize("/../../etc/passwd", norm, sizeof norm) == 0 &&
+              strcmp(norm, "/etc/passwd") == 0,
+              "vfs normalize cannot escape root");
+        CHECK(lp_vfs_normalize("hello.txt", norm, sizeof norm) == 0 &&
+              strcmp(norm, "/hello.txt") == 0,
+              "vfs normalize relative against cwd /");
+        CHECK(lp_vfs_translate("/usr/bin/ls", out, sizeof out) == 0 &&
+              strstr(out, "/usr/bin/ls") != NULL,
+              "vfs translate /usr/bin/ls");
+        if (argc > 2) {
+            FILE *f = fopen(out, "rb");
+            CHECK(f != NULL, "vfs translated ls exists in rootfs");
+            if (f) fclose(f);
+            CHECK(lp_vfs_translate("/lib64/libc.so.6", out, sizeof out) == 0 &&
+                  strstr(out, "/usr/lib64/libc.so.6") != NULL,
+                  "vfs /lib64 falls back to /usr/lib64");
+            CHECK(lp_vfs_translate("/lib/ld-linux-aarch64.so.1", out,
+                                   sizeof out) == 0 &&
+                  strstr(out, "/lib/ld-linux-aarch64.so.1") != NULL,
+                  "vfs ld.so found at /lib");
+            CHECK(lp_vfs_translate("/bin/echo", out, sizeof out) == 0 &&
+                  strstr(out, "/usr/bin/echo") != NULL,
+                  "vfs /bin falls back to /usr/bin");
+            /* Rootfs binaries: dynamic glibc aarch64 with PT_INTERP. */
+            const char *bins[] = {"ls", "cat", "echo", "uname", "env",
+                                  "id", "wc", "head", "sort", "pwd", "true"};
+            for (size_t bi = 0; bi < sizeof bins / sizeof bins[0]; bi++) {
+                char path[1200];
+                snprintf(path, sizeof path, "%s/usr/bin/%s", root, bins[bi]);
+                FILE *bf = fopen(path, "rb");
+                if (!bf) { CHECK(0, "rootfs binary exists"); continue; }
+                unsigned char hdr[64];
+                size_t rd = fread(hdr, 1, sizeof hdr, bf);
+                fclose(bf);
+                uint16_t machine, etype;
+                memcpy(&machine, hdr + 18, 2);
+                memcpy(&etype, hdr + 16, 2);
+                if (!(rd == sizeof hdr && memcmp(hdr, "\x7f" "ELF", 4) == 0 &&
+                      machine == 183 && etype == 3)) {
+                    printf("FAIL: rootfs %s is aarch64 ET_DYN\n", bins[bi]);
+                    failures++;
+                }
+            }
+            printf("ok: rootfs coreutils are aarch64 ET_DYN (11 binaries)\n");
+            /* libc svc/TPIDR site counts sane for trampoline sizing. */
+            char path[1200];
+            snprintf(path, sizeof path, "%s/usr/lib64/libc.so.6", root);
+            FILE *lf = fopen(path, "rb");
+            CHECK(lf != NULL, "rootfs libc opens");
+            if (lf) {
+                fseek(lf, 0, SEEK_END); long sz = ftell(lf);
+                fseek(lf, 0, SEEK_SET);
+                unsigned char *elf = malloc((size_t)sz);
+                if (fread(elf, 1, (size_t)sz, lf) == (size_t)sz) {
+                    uint64_t phoff; memcpy(&phoff, elf + 32, 8);
+                    uint16_t phentsize, phnum;
+                    memcpy(&phentsize, elf + 54, 2);
+                    memcpy(&phnum, elf + 56, 2);
+                    int svc = 0, tpidr = 0;
+                    for (int i = 0; i < phnum; i++) {
+                        const unsigned char *ph =
+                            elf + phoff + (size_t)i * phentsize;
+                        uint32_t type, flags;
+                        memcpy(&type, ph, 4); memcpy(&flags, ph + 4, 4);
+                        if (type == 1 && (flags & 1)) {
+                            uint64_t off, va, filesz;
+                            memcpy(&off, ph + 8, 8);
+                            memcpy(&va, ph + 16, 8);
+                            memcpy(&filesz, ph + 32, 8);
+                            svc += lp_scan_svc(
+                                (const uint32_t *)(elf + off),
+                                (size_t)filesz, va, NULL, 0);
+                            const uint32_t *text =
+                                (const uint32_t *)(elf + off);
+                            for (uint64_t j = 0; j + 4 <= filesz; j += 4)
+                                if (lp_is_tpidr(text[j / 4])) tpidr++;
+                        }
+                    }
+                    printf("info: libc svc sites = %d, tpidr sites = %d\n",
+                           svc, tpidr);
+                    CHECK(svc > 100 && svc < 2000, "libc svc count sane");
+                    CHECK(tpidr > 100 && tpidr < 5000,
+                          "libc tpidr count sane");
+                }
+                free(elf);
+                fclose(lf);
+            }
+        }
+        /* dirent64 encoding */
+        unsigned char dbuf[64];
+        size_t rl = lp_encode_dirent64(dbuf, sizeof dbuf, 42, 7, 8, "ls");
+        uint64_t ino, off; uint16_t reclen;
+        memcpy(&ino, dbuf, 8); memcpy(&off, dbuf + 8, 8);
+        memcpy(&reclen, dbuf + 16, 2);
+        CHECK(rl == 24 && reclen == 24 && ino == 42 && off == 7 &&
+              dbuf[18] == 8 && strcmp((char *)dbuf + 19, "ls") == 0,
+              "dirent64 record encoding");
+        CHECK(lp_encode_dirent64(dbuf, 16, 1, 1, 8, "longname") == 0,
+              "dirent64 refuses too-small buffer");
+    }
+
+    /* Gate 2: atomic + FP fault emulation (encodings from
+     * clang -march=armv8-a+lse / llvm-objdump). */
+    {
+        static unsigned char backing[4096];
+        uint64_t rx = 0x100000000ull;
+        int64_t delta = (int64_t)((uintptr_t)backing - (uintptr_t)rx);
+        lp_regs r; memset(&r, 0, sizeof r);
+        r.pc = rx + 0x100;
+        uint64_t stored;
+        /* ldxr x0,[x1] / stxr w2,x0,[x1] */
+        memset(backing, 0, sizeof backing);
+        uint64_t init = 0x1122334455667788ull;
+        memcpy(backing + 0x200, &init, 8);
+        r.x[1] = rx + 0x200; r.x[0] = 0; r.x[2] = 99;
+        CHECK(lp_emulate_fault(0xc85f7c20u, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[0] == init, "emulate ldxr");
+        r.x[0] = 0xdeadbeefull;
+        CHECK(lp_emulate_fault(0xc8027c20u, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[2] == 0, "emulate stxr succeeds (single-threaded)");
+        memcpy(&stored, backing + 0x200, 8);
+        CHECK(stored == 0xdeadbeefull, "stxr wrote through alias");
+        /* ldar x0,[x1] / stlr x0,[x1] */
+        r.x[0] = 0;
+        CHECK(lp_emulate_fault(0xc8dffc20u, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[0] == 0xdeadbeefull, "emulate ldar");
+        r.x[0] = 0xcafeull;
+        CHECK(lp_emulate_fault(0xc89ffc20u, &r, rx, sizeof backing, delta) == 1,
+              "emulate stlr");
+        memcpy(&stored, backing + 0x200, 8);
+        CHECK(stored == 0xcafeull, "stlr wrote through alias");
+        /* cas x0,x2,[x1]: expected in x0, new in x2, old returned in x0 */
+        r.x[0] = 0xcafeull; r.x[2] = 0x1234ull;
+        CHECK(lp_emulate_fault(0xc8a07c22u, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[0] == 0xcafeull, "emulate cas match returns old");
+        memcpy(&stored, backing + 0x200, 8);
+        CHECK(stored == 0x1234ull, "cas stored new value");
+        r.x[0] = 0x9999ull; r.x[2] = 0x5555ull;
+        CHECK(lp_emulate_fault(0xc8a07c22u, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[0] == 0x1234ull, "emulate cas mismatch returns current");
+        memcpy(&stored, backing + 0x200, 8);
+        CHECK(stored == 0x1234ull, "cas mismatch did not store");
+        /* ldadd x0,x2,[x1]: old -> x2, mem += x0 */
+        r.x[0] = 0x10ull; r.x[2] = 0;
+        CHECK(lp_emulate_fault(0xf8200022u, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[2] == 0x1234ull, "emulate ldadd returns old");
+        memcpy(&stored, backing + 0x200, 8);
+        CHECK(stored == 0x1244ull, "ldadd updated memory");
+        /* swp x0,x2,[x1] */
+        r.x[0] = 0x7777ull;
+        CHECK(lp_emulate_fault(0xf8208022u, &r, rx, sizeof backing, delta) == 1 &&
+              r.x[2] == 0x1244ull, "emulate swp");
+        /* prfm pldl1keep,[x1,#64] is a nop in-region */
+        CHECK(lp_emulate_fault(0xf9802020u, &r, rx, sizeof backing, delta) == 1,
+              "emulate prfm as nop");
+        /* FP: str q0,[x1,#16] / ldr q0,[x1] (16 bytes, opc>=2 form) */
+        memset(backing, 0, sizeof backing);
+        r.v[0][0] = 0x0123456789abcdefull;
+        r.v[0][1] = 0xfedcba9876543210ull;
+        CHECK(lp_emulate_fault(0x3d800420u, &r, rx, sizeof backing, delta) == 1,
+              "emulate str q0");
+        memcpy(&stored, backing + 0x210, 8);
+        CHECK(stored == 0x0123456789abcdefull, "str q wrote low half");
+        memcpy(&stored, backing + 0x218, 8);
+        CHECK(stored == 0xfedcba9876543210ull, "str q wrote high half");
+        r.v[0][0] = r.v[0][1] = 0;
+        r.x[1] = rx + 0x210;
+        CHECK(lp_emulate_fault(0x3dc00020u, &r, rx, sizeof backing, delta) == 1 &&
+              r.v[0][0] == 0x0123456789abcdefull &&
+              r.v[0][1] == 0xfedcba9876543210ull, "emulate ldr q0");
+        /* ldp q0,q1,[x1,#32] / stp q0,q1,[x1,#32] pair sizes */
+        r.x[1] = rx + 0x200;
+        r.v[0][0] = 11; r.v[0][1] = 12; r.v[1][0] = 21; r.v[1][1] = 22;
+        CHECK(lp_emulate_fault(0xad010420u, &r, rx, sizeof backing, delta) == 1,
+              "emulate stp q pair");
+        r.v[0][0] = r.v[0][1] = r.v[1][0] = r.v[1][1] = 0;
+        CHECK(lp_emulate_fault(0xad410420u, &r, rx, sizeof backing, delta) == 1 &&
+              r.v[0][0] == 11 && r.v[0][1] == 12 &&
+              r.v[1][0] == 21 && r.v[1][1] == 22, "emulate ldp q pair");
+        /* shim: getuid/getcwd/clone ENOSYS/futex mismatch */
+        uint32_t repl = 0;
+        CHECK(lp_patch_sysreg(0xd5380000u, &repl) == 1 && repl == 0xd2800000u,
+              "patch mrs MIDR_EL1 -> mov x0,#0");
+        CHECK(lp_patch_sysreg(0xd53b2522u, &repl) == 1 && repl == 0xd2800002u,
+              "patch mrs GCSPR_EL0 -> mov x2,#0");
+        CHECK(lp_patch_sysreg(0xd51ba282u, &repl) == 1 && repl == 0xd503201fu,
+              "patch msr POR_EL0 -> nop");
+        CHECK(lp_patch_sysreg(0xd53bd040u, &repl) == 0,
+              "tpidr site not sysreg-patched");
+        CHECK(lp_shim(0, 0, 0, 0, 0, 0, 174) == 1000, "shim getuid 1000");
+        char cwd[64];
+        long cw = lp_shim((long)(uintptr_t)cwd, sizeof cwd, 0, 0, 0, 0, 17);
+        CHECK(cw == 2 && strcmp(cwd, "/") == 0, "shim getcwd /");
+        CHECK(lp_shim(0, 0, 0, 0, 0, 0, 220) == -38,
+              "shim clone -> -ENOSYS (Gate 3)");
+        static uint32_t futex_word = 5;
+        CHECK(lp_shim((long)(uintptr_t)&futex_word, 0, 7, 0, 0, 0, 98) == -11,
+              "shim futex WAIT mismatch -> -EAGAIN");
+        CHECK(lp_shim((long)(uintptr_t)&futex_word, 1, 1, 0, 0, 0, 98) == 0,
+              "shim futex WAKE -> 0");
     }
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;

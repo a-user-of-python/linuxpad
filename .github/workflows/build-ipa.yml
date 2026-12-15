@@ -11,11 +11,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Host unit tests (patcher + shim + guest ELF shape)
+      - name: Host unit tests (patcher + shim + VFS + decoder + rootfs)
         run: |
           clang -O2 -Wall -Wextra -DLP_HOST_TEST -o /tmp/test_patcher \
             tests/test_patcher.c app/loader.c guest/bench.c
-          /tmp/test_patcher guest/guest.elf
+          /tmp/test_patcher guest/guest.elf rootfs
+
+      - name: Verify rootfs slice is dynamic glibc aarch64
+        run: |
+          for b in ls cat echo uname env id wc head sort pwd true; do
+            file rootfs/usr/bin/$b | grep -q "ARM aarch64" || { echo "$b not aarch64"; exit 1; }
+            file rootfs/usr/bin/$b | grep -q "dynamically linked" || { echo "$b not dynamic"; exit 1; }
+            strings rootfs/usr/bin/$b | grep -q "/lib/ld-linux-aarch64.so.1" || { echo "$b PT_INTERP mismatch"; exit 1; }
+          done
+          for l in rootfs/lib/ld-linux-aarch64.so.1 \
+                   rootfs/usr/lib64/libc.so.6 \
+                   rootfs/usr/lib64/libselinux.so.1 \
+                   rootfs/usr/lib64/libcap.so.2 \
+                   rootfs/usr/lib64/libpcre2-8.so.0 \
+                   rootfs/usr/lib64/libnss_files.so.2; do
+            file $l | grep -q "ARM aarch64" || { echo "$l not aarch64"; exit 1; }
+          done
+          test -f rootfs/etc/os-release
+          du -sh rootfs
+          echo "rootfs slice checks passed"
 
       - name: Verify guest ELF is static musl aarch64, no x18 use
         run: |
@@ -50,6 +69,9 @@ jobs:
             -o build/LinuxPad.app/LinuxPad
           cp app/Info.plist build/LinuxPad.app/Info.plist
           cp guest/guest.elf build/LinuxPad.app/guest.elf
+          cp -R rootfs build/LinuxPad.app/rootfs
+          test -f build/LinuxPad.app/rootfs/usr/bin/ls
+          test -f build/LinuxPad.app/rootfs/lib/ld-linux-aarch64.so.1
           plutil -lint build/LinuxPad.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" \
             build/LinuxPad.app/Info.plist | grep -qx "com.user.linuxpad"
@@ -70,11 +92,11 @@ jobs:
           echo "entitlements embedded: OK"
           mkdir -p build/Payload
           cp -R build/LinuxPad.app build/Payload/
-          cd build && zip -qry "LinuxPad v0.1.3.ipa" Payload
-          ls -lh "LinuxPad v0.1.3.ipa"
-          unzip -l "LinuxPad v0.1.3.ipa"
+          cd build && zip -qry "LinuxPad v0.2.ipa" Payload
+          ls -lh "LinuxPad v0.2.ipa"
+          unzip -l "LinuxPad v0.2.ipa"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LinuxPad-v0.1.3-unsigned
-          path: build/LinuxPad v0.1.3.ipa
+          name: LinuxPad-v0.2-unsigned
+          path: build/LinuxPad v0.2.ipa

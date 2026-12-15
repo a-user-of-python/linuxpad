@@ -1,0 +1,6 @@
+NAME="LinuxPad"
+PRETTY_NAME="LinuxPad (Fedora 44 userspace, Gate 2)"
+ID=linuxpad
+ID_LIKE=fedora
+VERSION_ID=44
+VERSION="44 (Gate 2 coreutils slice)"

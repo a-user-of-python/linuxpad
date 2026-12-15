@@ -16,6 +16,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #ifdef __APPLE__
 #include <dlfcn.h>
@@ -82,6 +87,66 @@ static volatile uint64_t g_guest_tpidr;
 static int g_tpidr_sites;
 static uintptr_t g_last_fault_tpidr_raw;
 
+/* ---------- Gate 2 state: virtual FS, fd table, arena ----------
+ * The executable region is laid out as: [arena 12MB][trampolines 2MB]
+ * [smoke page]. The arena is a bump allocator reset per command; it
+ * holds the main image, ld.so, every library ld.so maps PROT_EXEC,
+ * and PROT_NONE reservations ld.so makes before mapping segments
+ * MAP_FIXED over them. Guest munmap of arena memory is a no-op
+ * (reclaimed by the per-command reset); that is a documented
+ * simplification, safe because commands are short-lived and the arena
+ * is sized for the whole library set several times over. */
+#define LP_ARENA_SZ   (12u << 20)
+#define LP_TRAMP_AREA (2u << 20)
+#define LP_REGION_NEED (LP_ARENA_SZ + LP_TRAMP_AREA + 16384u)
+static size_t g_arena_off;      /* bump offset inside arena */
+static size_t g_tramp_off;      /* bump offset inside trampoline area */
+static int g_patched_svc;       /* totals across all images this run */
+static int g_patched_tpidr;
+static int g_patched_sysreg;
+static char g_rootfs[1024];     /* host path of rootfs slice */
+static char g_cwd[512] = "/";   /* guest cwd */
+static char g_guest_exe[256];   /* guest path of running command */
+/* Cached executable region (one-shot per debugger attach; reused,
+ * upgraded in place if a later gate needs a bigger one and the
+ * debugger is attached again). */
+enum lp_method { LP_M_NONE = 0, LP_M_MAP_JIT, LP_M_TXM_ALIAS, LP_M_MPROTECT };
+static unsigned char *g_rx, *g_rw;
+static size_t g_region_sz;
+static enum lp_method g_method;
+
+/* Guest fd table. 0/1/2 are captured stdio; >=3 are VFS objects. */
+enum lp_fd_kind { LP_FD_FREE = 0, LP_FD_STDIO, LP_FD_FILE, LP_FD_DIR,
+                  LP_FD_DEVNULL, LP_FD_DEVZERO, LP_FD_DEVURANDOM };
+#define LP_MAX_FD 64
+typedef struct {
+    int kind;
+    int refcount;
+    FILE *f;                    /* LP_FD_FILE */
+    DIR *d;                     /* LP_FD_DIR */
+    uint64_t dir_cookie;        /* getdents64 d_off counter */
+    char guest_path[256];
+} lp_fd;
+static lp_fd g_fds[LP_MAX_FD] = {
+    { LP_FD_STDIO, 1, NULL, NULL, 0, "" },
+    { LP_FD_STDIO, 1, NULL, NULL, 0, "" },
+    { LP_FD_STDIO, 1, NULL, NULL, 0, "" },
+};
+
+/* Host anonymous mappings handed to the guest (malloc arenas, TLS,
+ * thread stacks). Tracked so munmap/mprotect only ever touch memory
+ * we actually gave out, never arbitrary host addresses. */
+#define LP_MAX_HOST_MAPS 128
+static struct { uintptr_t addr; size_t len; } g_host_maps[LP_MAX_HOST_MAPS];
+static int g_host_maps_n;
+
+/* Defined later; used by the shim's mmap path. */
+static int lp_patch_range(uintptr_t rx_addr, unsigned char *rw_ptr,
+                          size_t len);
+static void lp_region_write_begin(void);
+static void lp_region_write_end(uintptr_t rx_addr, size_t len);
+static unsigned char *lp_rx_to_rw(uintptr_t rx_addr);
+
 uint64_t lp_native_bench(void) { return lp_bench_run(); }
 
 /* ---------- JIT diagnostics (csops + entitlements) ---------- */
@@ -144,11 +209,8 @@ static uint32_t lp_cs_status(void) { return 0; }
 static int lp_entitlement_bool(const char *name) { (void)name; return -1; }
 #endif
 
-/* Cached executable region (one-shot per debugger attach; reused). */
-enum lp_method { LP_M_NONE = 0, LP_M_MAP_JIT, LP_M_TXM_ALIAS, LP_M_MPROTECT };
-static unsigned char *g_rx, *g_rw;
-static size_t g_region_sz;
-static enum lp_method g_method;
+/* Cached executable region globals are defined with the Gate 2 state
+ * near the top of this file (the shim's mmap path needs them). */
 static const char *lp_method_name(enum lp_method m) {
     switch (m) {
     case LP_M_MAP_JIT: return "MAP_JIT";
@@ -238,14 +300,14 @@ static int lp_alias_access(uint64_t addr, int size, int is_load,
     return 1;
 }
 /* Load/store single register, shared tail. opc: 0 store, 1 load,
- * 2 load sign-extend to 64, 3 load sign-extend to 32. fp: SIMD reg. */
+ * 2 load sign-extend to 64, 3 load sign-extend to 32. fp: SIMD reg
+ * (opc already normalized to 0 store / 1 load, size_log2 0..4). */
 static int lp_ls_single(lp_regs *r, int size_log2, int opc, int fp,
                         uint64_t addr, int rt,
                         uint64_t rx_base, uint64_t rx_size, int64_t delta) {
     int size = 1 << size_log2;
     if (fp) {
-        if (opc > 1) return 0;
-        if (size_log2 == 3) size = 16; /* Q register */
+        if (opc > 1 || size > 16) return 0;
         unsigned char *vreg = (unsigned char *)&r->v[rt][0];
         if (addr < rx_base || addr + (uint64_t)size > rx_base + rx_size) return 0;
         unsigned char *p = (unsigned char *)(uintptr_t)(addr + (uint64_t)delta);
@@ -266,6 +328,115 @@ static int lp_ls_single(lp_regs *r, int size_log2, int opc, int fp,
     return 1;
 }
 
+/* FP load/store size/opc normalization: for unsigned-imm, unscaled and
+ * register-offset forms, opc 0=store 1=load with size_log2 = log2(size)
+ * for B/H/S/D, while Q is size=0 opc=2 (store) / opc=3 (load).
+ * Encodings verified against clang/llvm-objdump. */
+static void lp_fp_norm(int *size_log2, int *opc) {
+    if (*opc >= 2) { *size_log2 = 4; *opc &= 1; }
+}
+
+/* Atomics + ordered accesses (Gate 2: glibc locks/errno/malloc metadata
+ * live in library .data/.bss inside the RX region, so ldxr/stxr, ldar/
+ * stlr, cas, swp and ldadd-family instructions fault there). The guest
+ * is single-threaded (clone returns ENOSYS), so exclusives always
+ * succeed and RMW ops are plain read-modify-write through the alias.
+ * Encodings verified against clang -march=armv8-a+lse / llvm-objdump. */
+static int lp_emulate_atomic(uint32_t instr, lp_regs *r,
+                             uint64_t rx_base, uint64_t rx_size,
+                             int64_t delta) {
+    int size_log2 = (instr >> 30) & 3;
+    int size = 1 << size_log2;
+    int rn = (instr >> 5) & 31;
+    int rt = instr & 31;
+    uint64_t addr = lp_reg(r, rn);
+    uint64_t mask = size == 8 ? ~0ull : ((1ull << (size * 8)) - 1);
+
+    /* Exclusive / ordered / CAS: size 001000 o2 L o1 Rs o0 Rt2 Rn Rt */
+    if (((instr >> 24) & 0x3f) == 0x08) {
+        int o2 = (instr >> 23) & 1, L = (instr >> 22) & 1;
+        int o1 = (instr >> 21) & 1, rs = (instr >> 16) & 31;
+        int rt2 = (instr >> 10) & 31;
+        if (!o2 && !o1) {           /* ldxr/ldaxr, stxr/stlxr */
+            if (L) return lp_ls_single(r, size_log2, 1, 0, addr, rt,
+                                       rx_base, rx_size, delta);
+            uint64_t v = lp_reg(r, rt);
+            if (!lp_alias_access(addr, size, 0, &v, rx_base, rx_size, delta))
+                return 0;
+            if (rs != 31) r->x[rs] = 0; /* exclusive store always succeeds */
+            return 1;
+        }
+        if (!o2 && o1) {            /* ldxp/ldaxp, stxp/stlxp */
+            if (size_log2 < 2) return 0;
+            if (L) {
+                return lp_ls_single(r, size_log2, 1, 0, addr, rt,
+                                    rx_base, rx_size, delta) &&
+                       lp_ls_single(r, size_log2, 1, 0, addr + (uint64_t)size,
+                                    rt2, rx_base, rx_size, delta);
+            }
+            uint64_t v1 = lp_reg(r, rt), v2 = lp_reg(r, rt2);
+            if (!lp_alias_access(addr, size, 0, &v1, rx_base, rx_size, delta) ||
+                !lp_alias_access(addr + (uint64_t)size, size, 0, &v2,
+                                 rx_base, rx_size, delta))
+                return 0;
+            if (rs != 31) r->x[rs] = 0;
+            return 1;
+        }
+        if (o2 && !o1) {            /* ldar / stlr (Rs must be 31) */
+            if (rs != 31) return 0;
+            return lp_ls_single(r, size_log2, L ? 1 : 0, 0, addr, rt,
+                                rx_base, rx_size, delta);
+        }
+        /* o2 && o1: CAS/CASAL. Rs = expected (old value returned in Rs),
+         * Rt = new value. Rt2 must be 31. */
+        if (rt2 != 31) return 0;
+        uint64_t old = 0;
+        if (!lp_alias_access(addr, size, 1, &old, rx_base, rx_size, delta))
+            return 0;
+        uint64_t expected = (rs == 31 ? 0 : r->x[rs]) & mask;
+        if (old == expected) {
+            uint64_t nv = lp_reg(r, rt) & mask;
+            if (!lp_alias_access(addr, size, 0, &nv, rx_base, rx_size, delta))
+                return 0;
+        }
+        if (rs != 31) r->x[rs] = old;
+        return 1;
+    }
+
+    /* LSE RMW: size 111000 0 R Rs 1 opc(4) Rn Rt. opc: 0 add, 1 clr,
+     * 2 eor, 3 set, 4 smax, 5 smin, 6 umax, 7 umin, 8 swp.
+     * Rt=31 is the store-only form (stadd etc.). HWCAP omits ATOMICS
+     * so glibc normally picks LL/SC; supported anyway. */
+    if (((instr >> 24) & 0x3f) == 0x38 && ((instr >> 21) & 1)) {
+        int rs = (instr >> 16) & 31;
+        int opc = (instr >> 12) & 0xf;
+        if (opc > 8) return 0;
+        uint64_t old = 0;
+        if (!lp_alias_access(addr, size, 1, &old, rx_base, rx_size, delta))
+            return 0;
+        uint64_t src = (rs == 31 ? 0 : r->x[rs]) & mask;
+        uint64_t nv;
+        switch (opc) {
+        case 0: nv = (old + src) & mask; break;
+        case 1: nv = old & ~src; break;
+        case 2: nv = old ^ src; break;
+        case 3: nv = old | src; break;
+        case 4: nv = lp_sext(old, size * 8) > lp_sext(src, size * 8)
+                     ? old : src; break;
+        case 5: nv = lp_sext(old, size * 8) < lp_sext(src, size * 8)
+                     ? old : src; break;
+        case 6: nv = old > src ? old : src; break;
+        case 7: nv = old < src ? old : src; break;
+        default: nv = src; break;   /* swp */
+        }
+        if (!lp_alias_access(addr, size, 0, &nv, rx_base, rx_size, delta))
+            return 0;
+        if (rt != 31) r->x[rt] = old;
+        return 1;
+    }
+    return 0;
+}
+
 int lp_emulate_fault(uint32_t instr, lp_regs *r,
                      uint64_t rx_base, uint64_t rx_size, int64_t delta) {
     int rt = instr & 31;
@@ -274,41 +445,63 @@ int lp_emulate_fault(uint32_t instr, lp_regs *r,
     int fp = (instr >> 26) & 1;
     int opc = (instr >> 22) & 3;
 
-    /* LDR (literal): opc 011000 imm19 Rt; FP variant has bit26 set. */
+    if (lp_emulate_atomic(instr, r, rx_base, rx_size, delta)) return 1;
+
+    /* LDR (literal): opc 011000 imm19 Rt; FP variant has bit26 set.
+     * Integer opc: 0 = 32-bit, 1 = 64-bit, 2 = sign-extend 32.
+     * FP opc: 0 = S, 1 = D, 2 = Q. PRFM literal (opc 3, integer) is a
+     * prefetch hint: emulate as nop. */
     if ((instr & 0x3b000000u) == 0x18000000u) {
         int64_t imm = lp_sext((instr >> 5) & 0x7ffff, 19) * 4;
         uint64_t addr = (r->pc & ~3ull) + (uint64_t)imm;
-        if (fp) return lp_ls_single(r, size_log2, 1, 1, addr, rt, rx_base, rx_size, delta);
+        if (fp) {
+            if (size_log2 > 2) return 0;
+            return lp_ls_single(r, size_log2 + 2, 1, 1, addr, rt,
+                                rx_base, rx_size, delta);
+        }
         if (size_log2 == 0) return lp_ls_single(r, 2, 1, 0, addr, rt, rx_base, rx_size, delta);
         if (size_log2 == 1) return lp_ls_single(r, 3, 1, 0, addr, rt, rx_base, rx_size, delta);
         if (size_log2 == 2) return lp_ls_single(r, 2, 2, 0, addr, rt, rx_base, rx_size, delta);
-        return 0;
+        return (addr >= rx_base && addr < rx_base + rx_size) ? 1 : 0; /* prfm */
     }
-    /* Load/store unsigned immediate: size 111 fp 01 opc imm12 Rn Rt */
+    /* Load/store unsigned immediate: size 111 fp 01 opc imm12 Rn Rt.
+     * Integer size=3 opc=2 is PRFM (prefetch): nop if in region. */
     if ((instr & 0x3b000000u) == 0x39000000u) {
-        uint64_t imm = ((instr >> 10) & 0xfff) << size_log2;
-        return lp_ls_single(r, size_log2, opc, fp, lp_reg(r, rn) + imm, rt,
-                            rx_base, rx_size, delta);
+        int sl = size_log2, op = opc;
+        if (fp) lp_fp_norm(&sl, &op);
+        uint64_t imm = ((instr >> 10) & 0xfff) << sl;
+        uint64_t addr = lp_reg(r, rn) + imm;
+        if (!fp && size_log2 == 3 && opc == 2)
+            return (addr >= rx_base && addr < rx_base + rx_size) ? 1 : 0;
+        return lp_ls_single(r, sl, op, fp, addr, rt, rx_base, rx_size, delta);
     }
     /* Load/store unscaled / pre / post index:
-     * size 111 fp 00 opc imm9 idx(2) Rn Rt; idx 00 unscaled, 01 post, 11 pre */
+     * size 111 fp 00 opc imm9 idx(2) Rn Rt; idx 00 unscaled, 01 post, 11 pre.
+     * Integer size=3 opc=2 unscaled is PRFUM: nop if in region. */
     if ((instr & 0x3b200000u) == 0x38000000u) {
         int idx = (instr >> 10) & 3;
         if (idx == 2) return 0;
         int64_t imm = lp_sext((instr >> 12) & 0x1ff, 9);
         uint64_t base = lp_reg(r, rn);
         uint64_t addr = (idx == 1) ? base : base + (uint64_t)imm;
-        if (!lp_ls_single(r, size_log2, opc, fp, addr, rt, rx_base, rx_size, delta))
+        if (!fp && size_log2 == 3 && opc == 2 && idx == 0)
+            return (addr >= rx_base && addr < rx_base + rx_size) ? 1 : 0;
+        int sl = size_log2, op = opc;
+        if (fp) lp_fp_norm(&sl, &op);
+        if (!lp_ls_single(r, sl, op, fp, addr, rt, rx_base, rx_size, delta))
             return 0;
         if (idx != 0) lp_set_reg(r, rn, base + (uint64_t)imm);
         return 1;
     }
     /* Load/store register offset:
-     * size 111 fp 00 opc Rm option S 10 Rn Rt */
+     * size 111 fp 00 opc Rm option S 10 Rn Rt.
+     * Integer size=3 opc=2 is PRFM register form: nop if in region. */
     if ((instr & 0x3b200c00u) == 0x38200800u) {
         int rm = (instr >> 16) & 31;
         int option = (instr >> 13) & 7;
-        int shift = ((instr >> 12) & 1) ? size_log2 : 0;
+        int sl = size_log2, op = opc;
+        if (fp) lp_fp_norm(&sl, &op);
+        int shift = ((instr >> 12) & 1) ? sl : 0;
         uint64_t off;
         switch (option) {
         case 2: off = (uint64_t)(uint32_t)r->x[rm] << shift; break;      /* UXTW */
@@ -317,11 +510,13 @@ int lp_emulate_fault(uint32_t instr, lp_regs *r,
         case 7: off = (uint64_t)((int64_t)r->x[rm] << shift); break;     /* SXTX */
         default: return 0;
         }
-        return lp_ls_single(r, size_log2, opc, fp, lp_reg(r, rn) + off, rt,
-                            rx_base, rx_size, delta);
+        uint64_t addr = lp_reg(r, rn) + off;
+        if (!fp && size_log2 == 3 && opc == 2)
+            return (addr >= rx_base && addr < rx_base + rx_size) ? 1 : 0;
+        return lp_ls_single(r, sl, op, fp, addr, rt, rx_base, rx_size, delta);
     }
     /* Load/store pair: opc2 101 fp idx(2) load imm7 Rt2 Rn Rt
-     * opc2: 00 = 32-bit, 10 = 64-bit (integer); FP: 00 S, 01 D, 10 Q.
+     * opc2 integer: 00 = 32-bit, 10 = 64-bit; FP: 00 S, 01 D, 10 Q.
      * idx: 01 post, 10 signed offset, 11 pre. */
     if (((instr >> 27) & 7) == 5 && ((instr >> 25) & 1) == 0) {
         int idx = (instr >> 23) & 3;
@@ -331,15 +526,16 @@ int lp_emulate_fault(uint32_t instr, lp_regs *r,
         int pair_size_log2;
         if (fp) pair_size_log2 = size_log2 + 2;       /* S=2,D=3,Q=4 */
         else pair_size_log2 = (size_log2 == 2) ? 3 : (size_log2 == 0) ? 2 : -1;
-        if (pair_size_log2 < 0) return 0;
+        if (pair_size_log2 < 0 || pair_size_log2 > 4) return 0;
         int64_t imm = lp_sext((instr >> 15) & 0x7f, 7) << pair_size_log2;
         uint64_t base = lp_reg(r, rn);
         uint64_t addr = (idx == 1) ? base : base + (uint64_t)imm;
         int esize = 1 << pair_size_log2;
-        int single_log2 = fp ? size_log2 : (pair_size_log2 == 3 ? 3 : 2);
-        if (!lp_ls_single(r, single_log2, load, fp, addr, rt, rx_base, rx_size, delta))
+        if (!lp_ls_single(r, pair_size_log2, load, fp, addr, rt,
+                          rx_base, rx_size, delta))
             return 0;
-        if (!lp_ls_single(r, single_log2, load, fp, addr + (uint64_t)esize, rt2,
+        if (!lp_ls_single(r, pair_size_log2, load, fp,
+                          addr + (uint64_t)esize, rt2,
                           rx_base, rx_size, delta))
             return 0;
         if (idx != 2) lp_set_reg(r, rn, base + (uint64_t)imm);
@@ -348,18 +544,259 @@ int lp_emulate_fault(uint32_t instr, lp_regs *r,
     return 0;
 }
 
+/* ---------- virtual FS (Gate 2) ----------
+ * Guest paths resolve against the embedded rootfs slice (read-only).
+ * Lexical normalization only: "." and ".." are resolved textually and
+ * ".." at the root stays at the root, so no guest path can escape the
+ * slice. Fedora layout fallbacks: /lib64 -> /usr/lib64, /lib ->
+ * /usr/lib (and /lib itself, where ld.so lives), /bin -> /usr/bin,
+ * /sbin -> /usr/sbin. First existing candidate wins; if none exists
+ * the first candidate is returned so open() fails with a plain ENOENT
+ * against a sensible host path. */
+void lp_vfs_set_root(const char *root) {
+    snprintf(g_rootfs, sizeof g_rootfs, "%s", root ? root : "");
+}
+
+int lp_vfs_normalize(const char *guest_path, char *out, size_t outlen) {
+    if (!guest_path || !guest_path[0]) return -1;
+    char combined[1024];
+    if (guest_path[0] == '/')
+        snprintf(combined, sizeof combined, "%s", guest_path);
+    else
+        snprintf(combined, sizeof combined, "%s/%s", g_cwd, guest_path);
+    /* Split into components and resolve . / .. lexically. */
+    char *parts[64];
+    int n = 0;
+    char work[1024];
+    snprintf(work, sizeof work, "%s", combined);
+    for (char *tok = strtok(work, "/"); tok; tok = strtok(NULL, "/")) {
+        if (strcmp(tok, ".") == 0) continue;
+        if (strcmp(tok, "..") == 0) { if (n > 0) n--; continue; }
+        if (n < 64) parts[n++] = tok;
+    }
+    size_t pos = 0;
+    if (outlen < 2) return -1;
+    out[pos++] = '/';
+    out[pos] = 0;
+    for (int i = 0; i < n; i++) {
+        size_t l = strlen(parts[i]);
+        if (pos + l + 2 > outlen) return -1;
+        if (i) out[pos++] = '/';
+        memcpy(out + pos, parts[i], l);
+        pos += l;
+        out[pos] = 0;
+    }
+    return 0;
+}
+
+int lp_vfs_translate(const char *guest_path, char *out, size_t outlen) {
+    char norm[1024];
+    if (lp_vfs_normalize(guest_path, norm, sizeof norm) != 0) return -1;
+    if (!g_rootfs[0]) return -1;
+    /* Candidate guest prefixes to try, in order. */
+    static const struct { const char *from, *to; } map[] = {
+        { "/lib64/", "/usr/lib64/" }, { "/lib/", "/usr/lib/" },
+        { "/bin/", "/usr/bin/" },     { "/sbin/", "/usr/sbin/" },
+    };
+    char candidates[3][1200];
+    int nc = 0;
+    snprintf(candidates[nc++], 1200, "%s%s", g_rootfs,
+             strcmp(norm, "/") == 0 ? "" : norm);
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        size_t fl = strlen(map[i].from);
+        if (strncmp(norm, map[i].from, fl) == 0 && nc < 3) {
+            snprintf(candidates[nc++], 1200, "%s%s%s", g_rootfs,
+                     map[i].to, norm + fl);
+        }
+    }
+    /* Bare /lib64, /bin etc. (no trailing slash) map to the usr dir. */
+    static const struct { const char *from, *to; } bare[] = {
+        { "/lib64", "/usr/lib64" }, { "/bin", "/usr/bin" },
+        { "/sbin", "/usr/sbin" },
+    };
+    for (size_t i = 0; i < sizeof bare / sizeof bare[0]; i++) {
+        if (strcmp(norm, bare[i].from) == 0 && nc < 3)
+            snprintf(candidates[nc++], 1200, "%s%s", g_rootfs, bare[i].to);
+    }
+    for (int i = 0; i < nc; i++) {
+        struct stat st;
+        if (stat(candidates[i], &st) == 0) {
+            snprintf(out, outlen, "%s", candidates[i]);
+            return 0;
+        }
+    }
+    snprintf(out, outlen, "%s", candidates[0]);
+    return 0;
+}
+
+size_t lp_encode_dirent64(unsigned char *buf, size_t cap, uint64_t ino,
+                          uint64_t off, unsigned char type,
+                          const char *name) {
+    size_t name_len = strlen(name);
+    size_t reclen = (19 + name_len + 1 + 7) & ~(size_t)7;
+    if (reclen > cap) return 0;
+    memset(buf, 0, reclen);
+    memcpy(buf + 0, &ino, 8);            /* d_ino */
+    memcpy(buf + 8, &off, 8);            /* d_off */
+    uint16_t rl = (uint16_t)reclen;
+    memcpy(buf + 16, &rl, 2);            /* d_reclen */
+    buf[18] = type;                      /* d_type */
+    memcpy(buf + 19, name, name_len + 1);
+    return reclen;
+}
+
+/* Fill a Linux aarch64 struct stat (128 bytes) from a host stat.
+ * uid/gid are reported as 1000/1000 to match /etc/passwd in the slice,
+ * regardless of the host sandbox uid. */
+static void lp_fill_stat(unsigned char *st, const struct stat *hst) {
+    memset(st, 0, 128);
+    uint64_t ino = (uint64_t)hst->st_ino;
+    uint32_t mode = (uint32_t)hst->st_mode;
+    uint32_t nlink = (uint32_t)hst->st_nlink;
+    uint32_t uid = 1000, gid = 1000;
+    uint64_t rdev = (uint64_t)hst->st_rdev;
+    int64_t size = (int64_t)hst->st_size;
+    int64_t blksize = 4096;
+    int64_t blocks = (int64_t)hst->st_blocks;
+    memcpy(st + 8, &ino, 8);
+    memcpy(st + 16, &mode, 4);
+    memcpy(st + 20, &nlink, 4);
+    memcpy(st + 24, &uid, 4);
+    memcpy(st + 28, &gid, 4);
+    memcpy(st + 40, &rdev, 8);
+    memcpy(st + 48, &size, 8);
+    memcpy(st + 56, &blksize, 8);
+    memcpy(st + 64, &blocks, 8);
+#ifdef __APPLE__
+    int64_t at = (int64_t)hst->st_atimespec.tv_sec;
+    int64_t atn = (int64_t)hst->st_atimespec.tv_nsec;
+    int64_t mt = (int64_t)hst->st_mtimespec.tv_sec;
+    int64_t mtn = (int64_t)hst->st_mtimespec.tv_nsec;
+    int64_t ct = (int64_t)hst->st_ctimespec.tv_sec;
+    int64_t ctn = (int64_t)hst->st_ctimespec.tv_nsec;
+#else
+    int64_t at = (int64_t)hst->st_atim.tv_sec;
+    int64_t atn = (int64_t)hst->st_atim.tv_nsec;
+    int64_t mt = (int64_t)hst->st_mtim.tv_sec;
+    int64_t mtn = (int64_t)hst->st_mtim.tv_nsec;
+    int64_t ct = (int64_t)hst->st_ctim.tv_sec;
+    int64_t ctn = (int64_t)hst->st_ctim.tv_nsec;
+#endif
+    memcpy(st + 72, &at, 8);  memcpy(st + 80, &atn, 8);
+    memcpy(st + 88, &mt, 8);  memcpy(st + 96, &mtn, 8);
+    memcpy(st + 104, &ct, 8); memcpy(st + 112, &ctn, 8);
+}
+
+/* Fill a Linux struct statx (256 bytes). */
+static void lp_fill_statx(unsigned char *sx, const struct stat *hst) {
+    memset(sx, 0, 256);
+    uint32_t mask = 0x000007ff; /* STATX_BASIC_STATS */
+    uint32_t blksize = 4096;
+    uint32_t nlink = (uint32_t)hst->st_nlink;
+    uint32_t uid = 1000, gid = 1000;
+    uint16_t mode = (uint16_t)hst->st_mode;
+    uint64_t ino = (uint64_t)hst->st_ino;
+    uint64_t size = (uint64_t)hst->st_size;
+    uint64_t blocks = (uint64_t)hst->st_blocks;
+    memcpy(sx + 0, &mask, 4);
+    memcpy(sx + 4, &blksize, 4);
+    memcpy(sx + 16, &nlink, 4);
+    memcpy(sx + 20, &uid, 4);
+    memcpy(sx + 24, &gid, 4);
+    memcpy(sx + 28, &mode, 2);
+    memcpy(sx + 32, &ino, 8);
+    memcpy(sx + 40, &size, 8);
+    memcpy(sx + 48, &blocks, 8);
+    /* timestamps at 64/80/96: sec(8) nsec(4) pad(4) each */
+#ifdef __APPLE__
+    int64_t ts[3] = { (int64_t)hst->st_atimespec.tv_sec,
+                      (int64_t)hst->st_mtimespec.tv_sec,
+                      (int64_t)hst->st_ctimespec.tv_sec };
+    int32_t tn[3] = { (int32_t)hst->st_atimespec.tv_nsec,
+                      (int32_t)hst->st_mtimespec.tv_nsec,
+                      (int32_t)hst->st_ctimespec.tv_nsec };
+#else
+    int64_t ts[3] = { (int64_t)hst->st_atim.tv_sec,
+                      (int64_t)hst->st_mtim.tv_sec,
+                      (int64_t)hst->st_ctim.tv_sec };
+    int32_t tn[3] = { (int32_t)hst->st_atim.tv_nsec,
+                      (int32_t)hst->st_mtim.tv_nsec,
+                      (int32_t)hst->st_ctim.tv_nsec };
+#endif
+    for (int i = 0; i < 3; i++) {
+        memcpy(sx + 64 + i * 16, &ts[i], 8);
+        memcpy(sx + 72 + i * 16, &tn[i], 4);
+    }
+    uint32_t rdev_major = 0, rdev_minor = 0;
+    memcpy(sx + 128, &rdev_major, 4);
+    memcpy(sx + 132, &rdev_minor, 4);
+}
+
+/* Reset fd table to stdio-only, closing any host objects. */
+static void lp_fds_reset(void) {
+    for (int i = 0; i < LP_MAX_FD; i++) {
+        if (g_fds[i].kind == LP_FD_FILE && g_fds[i].f) fclose(g_fds[i].f);
+        if (g_fds[i].kind == LP_FD_DIR && g_fds[i].d) closedir(g_fds[i].d);
+        memset(&g_fds[i], 0, sizeof g_fds[i]);
+    }
+    for (int i = 0; i < 3; i++) {
+        g_fds[i].kind = LP_FD_STDIO;
+        g_fds[i].refcount = 1;
+    }
+}
+
+static lp_fd *lp_fd_get(long fd) {
+    if (fd < 0 || fd >= LP_MAX_FD || g_fds[fd].kind == LP_FD_FREE)
+        return NULL;
+    return &g_fds[fd];
+}
+
+static int lp_fd_alloc(void) {
+    for (int i = 3; i < LP_MAX_FD; i++)
+        if (g_fds[i].kind == LP_FD_FREE) return i;
+    return -1;
+}
+
+static void lp_fd_close_entry(lp_fd *e) {
+    if (--e->refcount > 0) return;
+    if (e->kind == LP_FD_FILE && e->f) fclose(e->f);
+    if (e->kind == LP_FD_DIR && e->d) closedir(e->d);
+    memset(e, 0, sizeof *e);
+}
+
 /* ---------- syscall shim ---------- */
-/* Linux aarch64 syscall numbers used by static musl startup + Gate 1. */
+/* Linux aarch64 (asm-generic) syscall numbers. Gate 1 needed a dozen;
+ * Gate 2 glibc/coreutils need the wider surface below. Unknown numbers
+ * return -ENOSYS and are logged, never faked as success. */
 enum {
-    SYS_read = 63, SYS_write = 64, SYS_close = 57, SYS_fstat = 80,
+    SYS_getcwd = 17, SYS_dup = 23, SYS_dup3 = 24, SYS_fcntl = 25,
+    SYS_ioctl = 29, SYS_mknodat = 33, SYS_mkdirat = 34,
+    SYS_unlinkat = 35, SYS_faccessat = 48, SYS_chdir = 49,
+    SYS_openat = 56, SYS_close = 57, SYS_pipe2 = 59,
+    SYS_getdents64 = 61, SYS_lseek = 62, SYS_read = 63, SYS_write = 64,
+    SYS_readv = 65, SYS_writev = 66, SYS_pread64 = 67, SYS_pwrite64 = 68,
+    SYS_readlinkat = 78, SYS_newfstatat = 79, SYS_fstat = 80,
     SYS_exit = 93, SYS_exit_group = 94, SYS_set_tid_address = 96,
-    SYS_clock_gettime = 113, SYS_sched_getaffinity = 123,
-    SYS_rt_sigaction = 134, SYS_rt_sigprocmask = 135,
-    SYS_uname = 160, SYS_getpid = 172, SYS_gettid = 178,
-    SYS_brk = 214, SYS_munmap = 215, SYS_mmap = 222, SYS_mprotect = 226,
-    SYS_ioctl = 29, SYS_prlimit64 = 261, SYS_getrandom = 278,
-    SYS_set_robust_list = 99, SYS_readlinkat = 78, SYS_openat = 56,
-    SYS_readv = 65, SYS_writev = 66, SYS_madvise = 233, SYS_futex = 98,
+    SYS_futex = 98, SYS_set_robust_list = 99, SYS_get_robust_list = 100,
+    SYS_nanosleep = 101, SYS_clock_gettime = 113, SYS_clock_getres = 114,
+    SYS_clock_nanosleep = 115, SYS_sched_yield = 124,
+    SYS_sched_getaffinity = 123, SYS_kill = 129, SYS_tkill = 130,
+    SYS_sigaltstack = 132, SYS_rt_sigaction = 134,
+    SYS_rt_sigprocmask = 135, SYS_rt_sigpending = 136,
+    SYS_getrusage = 165, SYS_prctl = 167, SYS_getcpu = 168,
+    SYS_gettimeofday = 169, SYS_getpid = 172, SYS_getppid = 173,
+    SYS_getuid = 174, SYS_geteuid = 175, SYS_getgid = 176,
+    SYS_getegid = 177, SYS_gettid = 178, SYS_sysinfo = 179,
+    SYS_brk = 214, SYS_munmap = 215, SYS_mremap = 216, SYS_mmap = 222,
+    SYS_mprotect = 226, SYS_madvise = 233, SYS_prlimit64 = 261,
+    SYS_getrandom = 278, SYS_membarrier = 283, SYS_statx = 291,
+    SYS_rseq = 293, SYS_clone = 220, SYS_clone3 = 435,
+    SYS_uname = 160, SYS_times = 153, SYS_getrlimit = 163,
+    SYS_capget = 90, SYS_capset = 91,
+    SYS_getxattr = 8, SYS_lgetxattr = 9, SYS_fgetxattr = 10,
+    SYS_listxattr = 11, SYS_llistxattr = 12, SYS_flistxattr = 13,
+    SYS_tgkill = 131, SYS_getresuid = 148, SYS_getresgid = 150,
+    SYS_getpgid = 155, SYS_getgroups = 158,
 };
 
 static const char *sys_name(long nr) {
@@ -369,62 +806,476 @@ static const char *sys_name(long nr) {
     case SYS_exit: return "exit"; case SYS_exit_group: return "exit_group";
     case SYS_set_tid_address: return "set_tid_address";
     case SYS_clock_gettime: return "clock_gettime";
+    case SYS_clock_getres: return "clock_getres";
+    case SYS_clock_nanosleep: return "clock_nanosleep";
+    case SYS_nanosleep: return "nanosleep";
     case SYS_sched_getaffinity: return "sched_getaffinity";
+    case SYS_sched_yield: return "sched_yield";
     case SYS_rt_sigaction: return "rt_sigaction";
     case SYS_rt_sigprocmask: return "rt_sigprocmask";
+    case SYS_rt_sigpending: return "rt_sigpending";
+    case SYS_sigaltstack: return "sigaltstack";
     case SYS_uname: return "uname"; case SYS_getpid: return "getpid";
+    case SYS_getppid: return "getppid";
+    case SYS_getuid: return "getuid"; case SYS_geteuid: return "geteuid";
+    case SYS_getgid: return "getgid"; case SYS_getegid: return "getegid";
     case SYS_gettid: return "gettid"; case SYS_brk: return "brk";
-    case SYS_munmap: return "munmap"; case SYS_mmap: return "mmap";
-    case SYS_mprotect: return "mprotect"; case SYS_ioctl: return "ioctl";
-    case SYS_prlimit64: return "prlimit64";
+    case SYS_munmap: return "munmap"; case SYS_mremap: return "mremap";
+    case SYS_mmap: return "mmap"; case SYS_mprotect: return "mprotect";
+    case SYS_ioctl: return "ioctl"; case SYS_prlimit64: return "prlimit64";
     case SYS_getrandom: return "getrandom";
     case SYS_set_robust_list: return "set_robust_list";
+    case SYS_get_robust_list: return "get_robust_list";
     case SYS_readlinkat: return "readlinkat";
-    case SYS_openat: return "openat";
-    case SYS_readv: return "readv"; case SYS_writev: return "writev";
-    case SYS_madvise: return "madvise"; case SYS_futex: return "futex";
+    case SYS_openat: return "openat"; case SYS_readv: return "readv";
+    case SYS_writev: return "writev"; case SYS_madvise: return "madvise";
+    case SYS_futex: return "futex"; case SYS_getcwd: return "getcwd";
+    case SYS_chdir: return "chdir"; case SYS_getdents64: return "getdents64";
+    case SYS_lseek: return "lseek"; case SYS_pread64: return "pread64";
+    case SYS_pwrite64: return "pwrite64";
+    case SYS_newfstatat: return "newfstatat";
+    case SYS_faccessat: return "faccessat"; case SYS_dup: return "dup";
+    case SYS_dup3: return "dup3"; case SYS_fcntl: return "fcntl";
+    case SYS_statx: return "statx"; case SYS_clone: return "clone";
+    case SYS_clone3: return "clone3"; case SYS_rseq: return "rseq";
+    case SYS_membarrier: return "membarrier";
+    case SYS_prctl: return "prctl"; case SYS_getcpu: return "getcpu";
+    case SYS_gettimeofday: return "gettimeofday";
+    case SYS_sysinfo: return "sysinfo"; case SYS_times: return "times";
+    case SYS_getrlimit: return "getrlimit";
+    case SYS_getrusage: return "getrusage";
+    case SYS_capget: return "capget"; case SYS_capset: return "capset";
+    case SYS_kill: return "kill"; case SYS_tkill: return "tkill";
+    case SYS_tgkill: return "tgkill"; case SYS_pipe2: return "pipe2";
+    case SYS_mkdirat: return "mkdirat"; case SYS_unlinkat: return "unlinkat";
+    case SYS_getgroups: return "getgroups";
+    case SYS_getresuid: return "getresuid";
+    case SYS_getresgid: return "getresgid";
+    case SYS_getpgid: return "getpgid";
+    case SYS_getxattr: return "getxattr";
+    case SYS_listxattr: return "listxattr";
+    case SYS_llistxattr: return "llistxattr";
+    case SYS_flistxattr: return "flistxattr";
     default: return "?";
     }
 }
 
+/* Linux errno values (asm-generic); host errno is translated. */
+enum {
+    L_EPERM = 1, L_ENOENT = 2, L_EIO = 5, L_EBADF = 9, L_EAGAIN = 11,
+    L_ENOMEM = 12, L_EACCES = 13, L_EFAULT = 14, L_EBUSY = 16,
+    L_EEXIST = 17, L_ENOTDIR = 20, L_EISDIR = 21, L_EINVAL = 22,
+    L_EMFILE = 24, L_ENOTTY = 25, L_ESPIPE = 29, L_EROFS = 30,
+    L_EPIPE = 32, L_ENAMETOOLONG = 36, L_ENOSYS = 38, L_ELOOP = 40,
+    L_ERANGE = 34, L_EOVERFLOW = 75, L_ENOTSUP = 95, L_ETIMEDOUT = 110,
+};
+static long lp_linux_errno(int e) {
+    switch (e) {
+    case ENOENT: return -L_ENOENT;
+    case EACCES: return -L_EACCES;
+    case EPERM: return -L_EPERM;
+    case EBADF: return -L_EBADF;
+    case EINVAL: return -L_EINVAL;
+    case ENOMEM: return -L_ENOMEM;
+    case EISDIR: return -L_EISDIR;
+    case ENOTDIR: return -L_ENOTDIR;
+    case EEXIST: return -L_EEXIST;
+    case EMFILE: return -L_EMFILE;
+    case ENFILE: return -L_EMFILE;
+    case ELOOP: return -L_ELOOP;
+    case ENAMETOOLONG: return -L_ENAMETOOLONG;
+    case EIO: return -L_EIO;
+    default: return -L_EIO;
+    }
+}
+
+/* Linux open/mmap flag values (asm-generic), distinct from Darwin's. */
+#define L_O_ACCMODE   00000003
+#define L_O_CREAT     00000100
+#define L_O_TRUNC     00001000
+#define L_O_APPEND    00002000
+#define L_O_DIRECTORY 00200000
+#define L_O_CLOEXEC   02000000
+#define L_O_PATH      010000000
+#define L_AT_FDCWD    (-100)
+#define L_AT_SYMLINK_NOFOLLOW 0x100
+#define L_AT_EMPTY_PATH       0x1000
+#define L_MAP_SHARED    0x01
+#define L_MAP_PRIVATE   0x02
+#define L_MAP_FIXED     0x10
+#define L_MAP_ANONYMOUS 0x20
+#define L_PROT_READ  1
+#define L_PROT_WRITE 2
+#define L_PROT_EXEC  4
+
+/* Arena helpers (defined with the Gate 2 loader below). */
+static uintptr_t lp_arena_alloc(size_t len, size_t align);
+static int lp_in_region(uintptr_t addr, size_t len);
+static void lp_host_map_track(uintptr_t addr, size_t len);
+
+static int lp_host_map_known(uintptr_t addr);
+
 long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
-    (void)a3; (void)a4; (void)a5;
     g_last_syscall_nr = nr;
     g_syscall_count++;
     long ret;
     switch (nr) {
-    case SYS_write:
-        if (a0 == 1 || a0 == 2) {
+    case SYS_write: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e) { ret = -L_EBADF; break; }
+        if (e->kind == LP_FD_STDIO) {
             sb_put(&g_out, (const char *)(uintptr_t)a1, (size_t)a2);
             ret = a2;
-        } else ret = -9; /* EBADF */
+        } else if (e->kind == LP_FD_DEVNULL || e->kind == LP_FD_DEVZERO ||
+                   e->kind == LP_FD_DEVURANDOM) {
+            ret = a2;
+        } else if (e->kind == LP_FD_FILE) {
+            ret = -L_EROFS; /* rootfs slice is read-only */
+        } else ret = -L_EBADF;
         break;
-    case SYS_read:
-        ret = 0; /* EOF */
+    }
+    case SYS_read: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e) { ret = -L_EBADF; break; }
+        if (e->kind == LP_FD_STDIO || e->kind == LP_FD_DEVNULL) {
+            ret = 0; /* EOF: no stdin in Gate 2 */
+        } else if (e->kind == LP_FD_DEVZERO) {
+            memset((void *)(uintptr_t)a1, 0, (size_t)a2);
+            ret = a2;
+        } else if (e->kind == LP_FD_DEVURANDOM) {
+            unsigned char *p = (unsigned char *)(uintptr_t)a1;
+#ifdef __APPLE__
+            arc4random_buf(p, (size_t)a2);
+#else
+            for (long i = 0; i < a2; i++) p[i] = (unsigned char)(rand() & 0xff);
+#endif
+            ret = a2;
+        } else if (e->kind == LP_FD_FILE) {
+            size_t n = fread((void *)(uintptr_t)a1, 1, (size_t)a2, e->f);
+            ret = (long)n;
+            if (n == 0 && ferror(e->f)) ret = -L_EIO;
+        } else if (e->kind == LP_FD_DIR) {
+            ret = -L_EISDIR;
+        } else ret = -L_EBADF;
         break;
+    }
     case SYS_writev: {
-        /* struct iovec { void *iov_base; size_t iov_len; } */
-        if (a0 != 1 && a0 != 2) { ret = -9; break; }
+        lp_fd *e = lp_fd_get(a0);
+        if (!e || (e->kind != LP_FD_STDIO && e->kind != LP_FD_DEVNULL)) {
+            ret = -L_EBADF; break;
+        }
         long total = 0;
         for (long i = 0; i < a2; i++) {
             const unsigned char *iov =
                 (const unsigned char *)(uintptr_t)a1 + i * 16;
             uintptr_t base; size_t len;
             memcpy(&base, iov, 8); memcpy(&len, iov + 8, 8);
-            sb_put(&g_out, (const char *)base, len);
+            if (e->kind == LP_FD_STDIO)
+                sb_put(&g_out, (const char *)base, len);
             total += (long)len;
         }
         ret = total;
         break;
     }
-    case SYS_readv:
-        ret = 0; /* EOF, like read */
+    case SYS_readv: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e) { ret = -L_EBADF; break; }
+        long total = 0;
+        for (long i = 0; i < a2; i++) {
+            const unsigned char *iov =
+                (const unsigned char *)(uintptr_t)a1 + i * 16;
+            uintptr_t base; size_t len;
+            memcpy(&base, iov, 8); memcpy(&len, iov + 8, 8);
+            long n = lp_shim(a0, (long)base, (long)len, 0, 0, 0, SYS_read);
+            if (n < 0) { ret = total ? total : n; goto readv_done; }
+            total += n;
+            if ((size_t)n < len) break;
+        }
+        ret = total;
+    readv_done:
         break;
-    case SYS_madvise:
-        ret = 0; /* hint only; musl mallocng uses it on free */
+    }
+    case SYS_pread64: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e || e->kind != LP_FD_FILE) { ret = -L_EBADF; break; }
+        ssize_t n = pread(fileno(e->f), (void *)(uintptr_t)a1,
+                          (size_t)a2, (off_t)a3);
+        ret = n < 0 ? lp_linux_errno(errno) : (long)n;
         break;
-    case SYS_close:
+    }
+    case SYS_pwrite64:
+        ret = -L_EROFS;
+        break;
+    case SYS_lseek: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e) { ret = -L_EBADF; break; }
+        if (e->kind == LP_FD_STDIO) { ret = -L_ESPIPE; break; }
+        if (e->kind != LP_FD_FILE) { ret = 0; break; }
+        int whence = (int)a2; /* SEEK_SET/CUR/END values match POSIX */
+        if (fseek(e->f, (long)a1, whence) != 0) {
+            ret = lp_linux_errno(errno); break;
+        }
+        ret = (long)ftell(e->f);
+        break;
+    }
+    case SYS_openat: {
+        /* a0=dirfd (only AT_FDCWD supported), a1=path, a2=flags */
+        const char *path = (const char *)(uintptr_t)a1;
+        long flags = a2;
+        if (a0 != L_AT_FDCWD) { ret = -L_ENOSYS; break; }
+        int fd = lp_fd_alloc();
+        if (fd < 0) { ret = -L_EMFILE; break; }
+        char norm[1024];
+        if (lp_vfs_normalize(path, norm, sizeof norm) != 0) {
+            ret = -L_ENAMETOOLONG; break;
+        }
+        lp_fd *e = &g_fds[fd];
+        memset(e, 0, sizeof *e);
+        e->refcount = 1;
+        snprintf(e->guest_path, sizeof e->guest_path, "%s", norm);
+        if (strcmp(norm, "/dev/null") == 0) e->kind = LP_FD_DEVNULL;
+        else if (strcmp(norm, "/dev/zero") == 0) e->kind = LP_FD_DEVZERO;
+        else if (strcmp(norm, "/dev/urandom") == 0 ||
+                 strcmp(norm, "/dev/random") == 0) e->kind = LP_FD_DEVURANDOM;
+        else if (strncmp(norm, "/dev/", 5) == 0 ||
+                 strncmp(norm, "/proc/", 6) == 0 ||
+                 strncmp(norm, "/sys/", 5) == 0) {
+            ret = -L_ENOENT; break; /* no dev/proc/sys in Gate 2 */
+        } else {
+            if ((flags & L_O_ACCMODE) != 0 || (flags & L_O_CREAT) ||
+                (flags & L_O_TRUNC) || (flags & L_O_APPEND)) {
+                ret = -L_EROFS; break;
+            }
+            char host[1200];
+            if (lp_vfs_translate(path, host, sizeof host) != 0) {
+                ret = -L_ENOENT; break;
+            }
+            struct stat hst;
+            if (stat(host, &hst) != 0) { ret = lp_linux_errno(errno); break; }
+            if (S_ISDIR(hst.st_mode)) {
+                e->d = opendir(host);
+                if (!e->d) { ret = lp_linux_errno(errno); break; }
+                e->kind = LP_FD_DIR;
+            } else {
+                if (flags & L_O_DIRECTORY) { ret = -L_ENOTDIR; break; }
+                e->f = fopen(host, "rb");
+                if (!e->f) { ret = lp_linux_errno(errno); break; }
+                e->kind = LP_FD_FILE;
+            }
+        }
+        ret = fd;
+        break;
+    }
+    case SYS_close: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e) { ret = -L_EBADF; break; }
+        lp_fd_close_entry(e);
         ret = 0;
+        break;
+    }
+    case SYS_dup:
+    case SYS_dup3: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e) { ret = -L_EBADF; break; }
+        long want = (nr == SYS_dup3) ? a1 : -1;
+        int fd = (want >= 0 && want < LP_MAX_FD) ? (int)want : lp_fd_alloc();
+        if (fd < 0) { ret = -L_EMFILE; break; }
+        if (g_fds[fd].kind != LP_FD_FREE && fd != (int)a0)
+            lp_fd_close_entry(&g_fds[fd]);
+        g_fds[fd] = *e;
+        g_fds[fd].refcount = e->refcount + 1;
+        e->refcount++;
+        ret = fd;
+        break;
+    }
+    case SYS_fcntl: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e) { ret = -L_EBADF; break; }
+        /* F_GETFD=1, F_SETFD=2, F_GETFL=3, F_SETFL=4, F_DUPFD=0 */
+        if (a1 == 3) ret = 0;            /* O_RDONLY */
+        else if (a1 == 0) {              /* F_DUPFD */
+            ret = lp_shim(a0, 0, 0, 0, 0, 0, SYS_dup);
+            g_syscall_count--;           /* don't double-count inner call */
+        } else ret = 0;
+        break;
+    }
+    case SYS_getdents64: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e || e->kind != LP_FD_DIR) { ret = -L_EBADF; break; }
+        unsigned char *buf = (unsigned char *)(uintptr_t)a1;
+        size_t cap = (size_t)a2, used = 0;
+        for (;;) {
+            long pos = telldir(e->d);
+            struct dirent *de = readdir(e->d);
+            if (!de) break;
+            unsigned char type = de->d_type; /* DT_* values match Linux */
+            size_t rl = lp_encode_dirent64(buf + used, cap - used,
+                                           (uint64_t)de->d_ino,
+                                           e->dir_cookie + 1, type,
+                                           de->d_name);
+            if (rl == 0) { seekdir(e->d, pos); break; }
+            used += rl;
+            e->dir_cookie++;
+        }
+        ret = (long)used;
+        break;
+    }
+    case SYS_newfstatat: {
+        /* a0=dirfd, a1=path, a2=statbuf, a3=flags */
+        const char *path = (const char *)(uintptr_t)a1;
+        char host[1200];
+        struct stat hst;
+        if ((a3 & L_AT_EMPTY_PATH) && path[0] == 0) {
+            lp_fd *e = lp_fd_get(a0);
+            if (!e) { ret = -L_EBADF; break; }
+            if (e->kind == LP_FD_FILE) {
+                if (fstat(fileno(e->f), &hst) != 0) {
+                    ret = lp_linux_errno(errno); break;
+                }
+            } else if (e->kind == LP_FD_DIR) {
+                if (lp_vfs_translate(e->guest_path, host, sizeof host) != 0 ||
+                    stat(host, &hst) != 0) {
+                    ret = lp_linux_errno(errno); break;
+                }
+            } else {
+                memset(&hst, 0, sizeof hst);
+                hst.st_mode = S_IFCHR | 0600;
+                hst.st_nlink = 1;
+            }
+        } else {
+            if (a0 != L_AT_FDCWD) { ret = -L_ENOSYS; break; }
+            char norm[1024];
+            if (lp_vfs_normalize(path, norm, sizeof norm) != 0) {
+                ret = -L_ENAMETOOLONG; break;
+            }
+            if (strncmp(norm, "/dev/", 5) == 0 ||
+                strncmp(norm, "/proc/", 6) == 0 ||
+                strncmp(norm, "/sys/", 5) == 0) {
+                if (strcmp(norm, "/dev/null") == 0 ||
+                    strcmp(norm, "/dev/zero") == 0 ||
+                    strcmp(norm, "/dev/urandom") == 0) {
+                    memset(&hst, 0, sizeof hst);
+                    hst.st_mode = S_IFCHR | 0666;
+                    hst.st_nlink = 1;
+                } else { ret = -L_ENOENT; break; }
+            } else {
+                if (lp_vfs_translate(path, host, sizeof host) != 0) {
+                    ret = -L_ENOENT; break;
+                }
+                int rc = (a3 & L_AT_SYMLINK_NOFOLLOW)
+                             ? lstat(host, &hst) : stat(host, &hst);
+                if (rc != 0) { ret = lp_linux_errno(errno); break; }
+            }
+        }
+        lp_fill_stat((unsigned char *)(uintptr_t)a2, &hst);
+        ret = 0;
+        break;
+    }
+    case SYS_fstat: {
+        lp_fd *e = lp_fd_get(a0);
+        if (!e) { ret = -L_EBADF; break; }
+        struct stat hst;
+        memset(&hst, 0, sizeof hst);
+        if (e->kind == LP_FD_FILE) {
+            if (fstat(fileno(e->f), &hst) != 0) {
+                ret = lp_linux_errno(errno); break;
+            }
+        } else if (e->kind == LP_FD_DIR) {
+            char host[1200];
+            if (lp_vfs_translate(e->guest_path, host, sizeof host) != 0 ||
+                stat(host, &hst) != 0) {
+                ret = lp_linux_errno(errno); break;
+            }
+        } else {
+            hst.st_mode = S_IFCHR | 0600;
+            hst.st_nlink = 1;
+        }
+        lp_fill_stat((unsigned char *)(uintptr_t)a1, &hst);
+        ret = 0;
+        break;
+    }
+    case SYS_statx: {
+        /* a0=dirfd, a1=path, a2=flags, a3=mask, a4=statxbuf */
+        const char *path = (const char *)(uintptr_t)a1;
+        struct stat hst;
+        char host[1200];
+        if ((a2 & L_AT_EMPTY_PATH) && path[0] == 0) {
+            lp_fd *e = lp_fd_get(a0);
+            if (!e || e->kind != LP_FD_FILE) { ret = -L_EBADF; break; }
+            if (fstat(fileno(e->f), &hst) != 0) {
+                ret = lp_linux_errno(errno); break;
+            }
+        } else {
+            if (a0 != L_AT_FDCWD) { ret = -L_ENOSYS; break; }
+            if (lp_vfs_translate(path, host, sizeof host) != 0) {
+                ret = -L_ENOENT; break;
+            }
+            int rc = (a2 & L_AT_SYMLINK_NOFOLLOW) ? lstat(host, &hst)
+                                                  : stat(host, &hst);
+            if (rc != 0) { ret = lp_linux_errno(errno); break; }
+        }
+        lp_fill_statx((unsigned char *)(uintptr_t)a4, &hst);
+        ret = 0;
+        break;
+    }
+    case SYS_faccessat: {
+        const char *path = (const char *)(uintptr_t)a1;
+        if (a0 != L_AT_FDCWD) { ret = -L_ENOSYS; break; }
+        char host[1200];
+        if (lp_vfs_translate(path, host, sizeof host) != 0) {
+            ret = -L_ENOENT; break;
+        }
+        /* Linux F_OK=0 X_OK=1 W_OK=2 R_OK=4 match POSIX values. */
+        if (access(host, (int)a2) != 0) ret = lp_linux_errno(errno);
+        else ret = 0;
+        break;
+    }
+    case SYS_readlinkat: {
+        const char *path = (const char *)(uintptr_t)a1;
+        char norm[1024];
+        if (lp_vfs_normalize(path, norm, sizeof norm) != 0) {
+            ret = -L_ENAMETOOLONG; break;
+        }
+        if (strcmp(norm, "/proc/self/exe") == 0) {
+            size_t l = strlen(g_guest_exe);
+            if (l > (size_t)a3) l = (size_t)a3;
+            memcpy((void *)(uintptr_t)a2, g_guest_exe, l);
+            ret = (long)l;
+            break;
+        }
+        char host[1200];
+        if (lp_vfs_translate(path, host, sizeof host) != 0) {
+            ret = -L_ENOENT; break;
+        }
+        ssize_t n = readlink(host, (char *)(uintptr_t)a2, (size_t)a3);
+        ret = n < 0 ? lp_linux_errno(errno) : (long)n;
+        break;
+    }
+    case SYS_getcwd: {
+        size_t l = strlen(g_cwd) + 1;
+        if (l > (size_t)a1) { ret = -L_ERANGE; break; }
+        memcpy((void *)(uintptr_t)a0, g_cwd, l);
+        ret = (long)l;
+        break;
+    }
+    case SYS_chdir: {
+        const char *path = (const char *)(uintptr_t)a0;
+        char norm[1024], host[1200];
+        if (lp_vfs_normalize(path, norm, sizeof norm) != 0) {
+            ret = -L_ENAMETOOLONG; break;
+        }
+        if (lp_vfs_translate(path, host, sizeof host) != 0) {
+            ret = -L_ENOENT; break;
+        }
+        struct stat hst;
+        if (stat(host, &hst) != 0) { ret = lp_linux_errno(errno); break; }
+        if (!S_ISDIR(hst.st_mode)) { ret = -L_ENOTDIR; break; }
+        snprintf(g_cwd, sizeof g_cwd, "%s", norm);
+        ret = 0;
+        break;
+    }
+    case SYS_madvise:
+        ret = 0; /* hint only */
         break;
     case SYS_exit:
     case SYS_exit_group:
@@ -433,14 +1284,57 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         siglongjmp(g_exit_jmp, 2);
         ret = 0;
         break;
+    case SYS_kill:
+    case SYS_tkill:
+    case SYS_tgkill: {
+        /* No signal delivery model yet. A fatal signal to self (glibc
+         * abort) exits the guest with 128+sig instead of looping. */
+        long sig = (nr == SYS_kill) ? a1 : (nr == SYS_tkill ? a1 : a2);
+        if (sig == 6 || sig == 11 || sig == 4 || sig == 8) {
+            g_exit_code = 128 + (int)sig;
+            sb_printf(&g_log, "%s(sig=%ld) -> exit %d\n",
+                      sys_name(nr), sig, g_exit_code);
+            siglongjmp(g_exit_jmp, 2);
+        }
+        ret = -L_ENOSYS;
+        break;
+    }
     case SYS_clock_gettime: {
         struct timespec ts;
         clockid_t clk = (a0 == 0) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
-        if (clock_gettime(clk, &ts) != 0) { ret = -22; break; }
+        if (clock_gettime(clk, &ts) != 0) { ret = -L_EINVAL; break; }
         long *tp = (long *)(uintptr_t)a1;
         tp[0] = (long)ts.tv_sec;
         tp[1] = (long)ts.tv_nsec;
         ret = 0;
+        break;
+    }
+    case SYS_clock_getres: {
+        long *tp = (long *)(uintptr_t)a1;
+        if (tp) { tp[0] = 0; tp[1] = 1; }
+        ret = 0;
+        break;
+    }
+    case SYS_nanosleep:
+    case SYS_clock_nanosleep: {
+        const long *req = (const long *)(uintptr_t)(nr == SYS_nanosleep ? a0 : a2);
+        struct timespec ts = { req[0], req[1] };
+        nanosleep(&ts, NULL);
+        ret = 0;
+        break;
+    }
+    case SYS_gettimeofday: {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        long *tv = (long *)(uintptr_t)a0;
+        if (tv) { tv[0] = (long)ts.tv_sec; tv[1] = (long)(ts.tv_nsec / 1000); }
+        ret = 0;
+        break;
+    }
+    case SYS_times: {
+        long *tms = (long *)(uintptr_t)a0;
+        if (tms) memset(tms, 0, 4 * sizeof(long));
+        ret = (long)(clock() * 100 / CLOCKS_PER_SEC);
         break;
     }
     case SYS_brk: {
@@ -450,48 +1344,208 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         break;
     }
     case SYS_mmap: {
+        /* a0=addr a1=len a2=prot a3=flags a4=fd a5=offset (Linux flags) */
+        uintptr_t addr = (uintptr_t)a0;
         size_t len = (size_t)a1;
         int prot = (int)a2;
-        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
-#ifdef __APPLE__
-        if (prot & PROT_EXEC) flags |= MAP_JIT;
-#endif
-        void *p = mmap(NULL, len, prot, flags, -1, 0);
-        ret = (p == MAP_FAILED) ? -12 /* ENOMEM */ : (long)(uintptr_t)p;
+        long flags = a3;
+        if (len == 0) { ret = -L_EINVAL; break; }
+        size_t alen = (len + 16383) & ~(size_t)16383;
+        int is_fixed = (flags & L_MAP_FIXED) != 0;
+        int is_anon = (flags & L_MAP_ANONYMOUS) != 0;
+        lp_fd *e = is_anon ? NULL : lp_fd_get(a4);
+        if (!is_anon && (!e || e->kind != LP_FD_FILE)) {
+            ret = -L_EBADF; break;
+        }
+        if (is_fixed) {
+            if (!lp_in_region(addr, alen)) {
+                /* Fixed map over a host anonymous range we handed out
+                 * (e.g. malloc arena commit): host mmap it. Never
+                 * MAP_FIXED over arbitrary host memory. */
+                if (!lp_host_map_known(addr) || (prot & L_PROT_EXEC)) {
+                    ret = -L_ENOMEM; break;
+                }
+                int hprot = ((prot & L_PROT_READ) ? PROT_READ : 0) |
+                            ((prot & L_PROT_WRITE) ? PROT_WRITE : 0);
+                void *p = mmap((void *)addr, alen, hprot,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                               -1, 0);
+                ret = p == MAP_FAILED ? -L_ENOMEM : (long)addr;
+                break;
+            }
+            /* Fixed map inside the arena: ld.so segment mapping. Copy
+             * file bytes through the writable alias, zero the rest,
+             * patch svc/TPIDR sites if executable. */
+            unsigned char *rw = lp_rx_to_rw(addr);
+            lp_region_write_begin();
+            memset(rw, 0, alen);
+            if (!is_anon) {
+                ssize_t n = pread(fileno(e->f), rw, len, (off_t)a5);
+                (void)n;
+            }
+            if (prot & L_PROT_EXEC)
+                lp_patch_range(addr, rw, len);
+            lp_region_write_end(addr, alen);
+            ret = (long)addr;
+            break;
+        }
+        if ((prot & L_PROT_EXEC) || (is_anon && prot == 0 && len <= (8u << 20))) {
+            /* Executable mappings, and ld.so's PROT_NONE library-span
+             * reservations (<=8MB; malloc's 64MB arena stays host-side),
+             * come from the arena so later MAP_FIXED segment maps and
+             * patching work. */
+            uintptr_t base = lp_arena_alloc(alen, 65536);
+            if (!base) { ret = -L_ENOMEM; break; }
+            unsigned char *rw = lp_rx_to_rw(base);
+            lp_region_write_begin();
+            memset(rw, 0, alen);
+            if (!is_anon) {
+                ssize_t n = pread(fileno(e->f), rw, len, (off_t)a5);
+                (void)n;
+            }
+            if (prot & L_PROT_EXEC)
+                lp_patch_range(base, rw, len);
+            lp_region_write_end(base, alen);
+            ret = (long)base;
+            break;
+        }
+        /* Plain data mapping: host memory, writable, atomics work. */
+        {
+            int hprot = ((prot & L_PROT_READ) ? PROT_READ : 0) |
+                        ((prot & L_PROT_WRITE) ? PROT_WRITE : 0);
+            void *p;
+            if (is_anon) {
+                p = mmap(NULL, alen, hprot, MAP_PRIVATE | MAP_ANONYMOUS,
+                         -1, 0);
+            } else {
+                p = mmap(NULL, alen, hprot, MAP_PRIVATE, fileno(e->f),
+                         (off_t)a5);
+            }
+            if (p == MAP_FAILED) { ret = -L_ENOMEM; break; }
+            lp_host_map_track((uintptr_t)p, alen);
+            ret = (long)(uintptr_t)p;
+        }
         break;
     }
-    case SYS_munmap:
-        ret = munmap((void *)(uintptr_t)a0, (size_t)a1) == 0 ? 0 : -22;
+    case SYS_munmap: {
+        uintptr_t addr = (uintptr_t)a0;
+        size_t len = (size_t)a1;
+        if (lp_in_region(addr, 1)) {
+            ret = 0; /* arena: reclaimed at per-command reset */
+        } else if (lp_host_map_known(addr)) {
+            ret = munmap((void *)addr, len) == 0 ? 0 : -L_EINVAL;
+        } else {
+            ret = 0; /* unknown range: never unmap host memory blindly */
+        }
         break;
-    case SYS_mprotect:
-        /* Gate 1: musl uses
-         * mprotect for RELRO/TLS guards. Report success, change nothing.
-         * Documented simplification, revisited in Gate 2. */
-        ret = 0;
+    }
+    case SYS_mremap:
+        ret = -L_ENOMEM; /* glibc malloc falls back to mmap+copy */
         break;
+    case SYS_mprotect: {
+        uintptr_t addr = (uintptr_t)a0;
+        if (lp_in_region(addr, 1)) {
+            /* Arena pages are RX with a writable alias; RELRO is a
+             * no-op here. Documented simplification. */
+            ret = 0;
+        } else if (lp_host_map_known(addr)) {
+            int hprot = ((a2 & L_PROT_READ) ? PROT_READ : 0) |
+                        ((a2 & L_PROT_WRITE) ? PROT_WRITE : 0);
+            if (a2 & L_PROT_EXEC) { ret = -L_EPERM; break; }
+            ret = mprotect((void *)addr, (size_t)a1, hprot) == 0
+                      ? 0 : -L_EINVAL;
+        } else {
+            ret = 0; /* stack guard etc.: nothing to protect */
+        }
+        break;
+    }
     case SYS_set_tid_address:
         ret = 1;
         break;
     case SYS_set_robust_list:
     case SYS_rt_sigaction:
     case SYS_rt_sigprocmask:
+    case SYS_rt_sigpending:
+    case SYS_sigaltstack:
+        /* No guest signal delivery model yet (Gate 3). Accepting
+         * registration keeps glibc/coreutils startup honest about
+         * what does not work: handlers simply never fire, except
+         * fatal self-signals handled above. Old-action buffers are
+         * zeroed where the ABI requires. */
+        if (nr == SYS_rt_sigaction && a2)
+            memset((void *)(uintptr_t)a2, 0, 40);
+        if (nr == SYS_rt_sigprocmask && a2)
+            memset((void *)(uintptr_t)a2, 0, 8);
+        if (nr == SYS_rt_sigpending && a0)
+            memset((void *)(uintptr_t)a0, 0, 8);
+        if (nr == SYS_sigaltstack && a1)
+            memset((void *)(uintptr_t)a1, 0, 24);
         ret = 0;
         break;
+    case SYS_get_robust_list: {
+        long *head = (long *)(uintptr_t)a1;
+        long *lenp = (long *)(uintptr_t)a2;
+        if (head) *head = 0;
+        if (lenp) *lenp = 24;
+        ret = 0;
+        break;
+    }
+    case SYS_futex: {
+        /* Single-threaded guest: WAIT with a mismatched value is
+         * -EAGAIN (correct); WAIT with a matching value would block
+         * forever in real Linux too, so report -ETIMEDOUT instead of
+         * hanging the app. WAKE/REQUEUE wake nobody: 0. */
+        int op = (int)a1 & 0x7f; /* strip FUTEX_PRIVATE/CLOCK flags */
+        if (op == 0) {            /* FUTEX_WAIT */
+            uint32_t val;
+            memcpy(&val, (const void *)(uintptr_t)a0, 4);
+            ret = (val != (uint32_t)a2) ? -L_EAGAIN : -L_ETIMEDOUT;
+        } else if (op == 1 || op == 3 || op == 4) {
+            ret = 0;              /* WAKE / REQUEUE / CMP_REQUEUE */
+        } else {
+            ret = -L_ENOSYS;
+        }
+        break;
+    }
     case SYS_getpid:
     case SYS_gettid:
         ret = 1;
         break;
-    case SYS_ioctl:
-        ret = -25; /* ENOTTY: stdout is captured, not a terminal */
+    case SYS_getppid:
+        ret = 1;
         break;
-    case SYS_fstat: {
-        /* struct stat is 128 bytes on aarch64 Linux; zero it and set
-         * st_mode (offset 16) to a character device. */
-        unsigned char *st = (unsigned char *)(uintptr_t)a1;
-        memset(st, 0, 128);
-        uint32_t mode = 0020000 | 0600;
-        memcpy(st + 16, &mode, 4);
+    case SYS_getuid:
+    case SYS_geteuid:
+    case SYS_getgid:
+    case SYS_getegid:
+        ret = 1000; /* matches /etc/passwd in the slice */
+        break;
+    case SYS_getresuid:
+    case SYS_getresgid: {
+        unsigned *ids[3] = { (unsigned *)(uintptr_t)a0,
+                             (unsigned *)(uintptr_t)a1,
+                             (unsigned *)(uintptr_t)a2 };
+        for (int i = 0; i < 3; i++) if (ids[i]) *ids[i] = 1000;
         ret = 0;
+        break;
+    }
+    case SYS_getgroups: {
+        if (a0 == 0) { ret = 1; break; }
+        unsigned *groups = (unsigned *)(uintptr_t)a1;
+        if (groups) groups[0] = 1000;
+        ret = 1;
+        break;
+    }
+    case SYS_getpgid:
+        ret = 1;
+        break;
+    case SYS_ioctl: {
+        /* TCGETS/TIOCGWINSZ: stdout is captured, not a terminal. */
+        if (a1 == 0x541b) { /* FIONREAD */
+            int *n = (int *)(uintptr_t)a2;
+            if (n) *n = 0;
+            ret = 0;
+        } else ret = -L_ENOTTY;
         break;
     }
     case SYS_uname: {
@@ -499,33 +1553,132 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         memset(u, 0, 6 * 65);
         strcpy(u + 0 * 65, "Linux");
         strcpy(u + 1 * 65, "linuxpad");
-        strcpy(u + 2 * 65, "6.0.0-linuxpad-gate1");
-        strcpy(u + 3 * 65, "#1");
+        strcpy(u + 2 * 65, "6.0.0-linuxpad-gate2");
+        strcpy(u + 3 * 65, "#2");
         strcpy(u + 4 * 65, "aarch64");
+        ret = 0;
+        break;
+    }
+    case SYS_sysinfo: {
+        unsigned char *si = (unsigned char *)(uintptr_t)a0;
+        memset(si, 0, 112);
+        int64_t uptime = 3600;
+        uint64_t totalram = 8ull << 30, freeram = 4ull << 30;
+        uint16_t procs = 1;
+        uint32_t mem_unit = 1;
+        memcpy(si + 0, &uptime, 8);
+        memcpy(si + 32, &totalram, 8);
+        memcpy(si + 40, &freeram, 8);
+        memcpy(si + 80, &procs, 2);
+        memcpy(si + 104, &mem_unit, 4);
         ret = 0;
         break;
     }
     case SYS_getrandom: {
         unsigned char *p = (unsigned char *)(uintptr_t)a0;
+#ifdef __APPLE__
+        arc4random_buf(p, (size_t)a1);
+#else
         for (long i = 0; i < a1; i++) p[i] = (unsigned char)(rand() & 0xff);
+#endif
         ret = a1;
         break;
     }
     case SYS_sched_getaffinity: {
         unsigned char *mask = (unsigned char *)(uintptr_t)a2;
         memset(mask, 0, (size_t)a1);
-        mask[0] = 0x0f; /* pretend 4 CPUs */
+        if (a1 >= 1) mask[0] = 0x0f; /* pretend 4 CPUs */
         ret = (long)a1;
         break;
     }
-    case SYS_prlimit64:
+    case SYS_sched_yield:
         ret = 0;
         break;
-    default:
-        ret = -38; /* ENOSYS: logged below, never faked as success */
+    case SYS_getcpu: {
+        unsigned *cpu = (unsigned *)(uintptr_t)a0;
+        unsigned *node = (unsigned *)(uintptr_t)a1;
+        if (cpu) *cpu = 0;
+        if (node) *node = 0;
+        ret = 0;
         break;
     }
-    sb_printf(&g_log, "%s(%ld) = %ld\n", sys_name(nr), nr, ret);
+    case SYS_prlimit64:
+    case SYS_getrlimit: {
+        /* struct rlimit { u64 cur, max; } */
+        long resource = a0;
+        unsigned char *old = (unsigned char *)(uintptr_t)
+            (nr == SYS_prlimit64 ? a3 : a1);
+        if (old) {
+            uint64_t cur = ~0ull, max = ~0ull;
+            if (resource == 3) cur = 8ull << 20;       /* RLIMIT_STACK */
+            else if (resource == 7) { cur = 1024; max = 4096; } /* NOFILE */
+            else if (resource == 9) { cur = 8ull << 30; } /* RLIMIT_AS */
+            memcpy(old, &cur, 8);
+            memcpy(old + 8, &max, 8);
+        }
+        ret = 0;
+        break;
+    }
+    case SYS_getrusage: {
+        memset((void *)(uintptr_t)a1, 0, 144);
+        ret = 0;
+        break;
+    }
+    case SYS_prctl: {
+        /* PR_SET_NAME=15, PR_GET_NAME=16, PR_GET_DUMPABLE=3,
+         * PR_CAPBSET_READ=23. Others: -EINVAL, logged. */
+        if (a0 == 15) ret = 0;
+        else if (a0 == 16) {
+            char *name = (char *)(uintptr_t)a1;
+            memset(name, 0, 16);
+            strcpy(name, "linuxpad");
+            ret = 0;
+        } else if (a0 == 3) ret = 1;
+        else if (a0 == 23) ret = 0;
+        else ret = -L_EINVAL;
+        break;
+    }
+    case SYS_capget: {
+        /* header {u32 version; int pid;} data[2] {eff,perm,inh} */
+        unsigned char *data = (unsigned char *)(uintptr_t)a1;
+        if (data) memset(data, 0, 24); /* no capabilities */
+        ret = 0;
+        break;
+    }
+    case SYS_capset:
+        ret = -L_EPERM;
+        break;
+    case SYS_getxattr:
+    case SYS_lgetxattr:
+    case SYS_fgetxattr:
+    case SYS_listxattr:
+    case SYS_llistxattr:
+    case SYS_flistxattr:
+        ret = -L_ENOTSUP; /* no xattrs in the slice; ls handles this */
+        break;
+    case SYS_mkdirat:
+    case SYS_unlinkat:
+    case SYS_mknodat:
+        ret = -L_EROFS;
+        break;
+    case SYS_clone:
+    case SYS_clone3:
+        /* No fake processes yet (Gate 3). glibc pthread_create fails
+         * cleanly with ENOSYS; sort is run with --parallel=1. */
+        ret = -L_ENOSYS;
+        break;
+    case SYS_rseq:
+        /* glibc disables rseq when registration fails. */
+        ret = -L_ENOSYS;
+        break;
+    default:
+        ret = -L_ENOSYS; /* logged below, never faked as success */
+        break;
+    }
+    if (g_log.len < 65536)
+        sb_printf(&g_log, "%s(%ld) = %ld\n", sys_name(nr), nr, ret);
+    else if (g_log.len < 65600)
+        sb_put(&g_log, "... syscall log truncated ...\n", 31);
     return ret;
 }
 
@@ -546,6 +1699,22 @@ int lp_build_trampoline(unsigned char *stub, uint64_t ret_addr,
 int lp_is_tpidr(uint32_t instr) {
     if ((instr & ~31u) == LP_MRS_TPIDR_BASE) return 1;
     if ((instr & ~31u) == LP_MSR_TPIDR_BASE) return 2;
+    return 0;
+}
+
+int lp_patch_sysreg(uint32_t instr, uint32_t *out) {
+    uint32_t base = instr & ~31u;
+    uint32_t rt = instr & 31u;
+    if (base == 0xd5380000u ||   /* mrs Xt, MIDR_EL1 */
+        base == 0xd53b2520u ||   /* mrs Xt, GCSPR_EL0 */
+        base == 0xd53ba280u) {   /* mrs Xt, POR_EL0 */
+        *out = 0xd2800000u | rt; /* mov Xt, #0: unknown CPU / no GCS */
+        return 1;
+    }
+    if (base == 0xd51ba280u) {   /* msr POR_EL0, Xt */
+        *out = 0xd503201fu;      /* nop */
+        return 1;
+    }
     return 0;
 }
 
@@ -630,7 +1799,10 @@ static uintptr_t g_last_fault_addr;
 static uint32_t g_last_fault_instr;
 static uintptr_t g_last_fault_pc;
 
-static void guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
+/* Non-static: entered via _lp_signal_entry (shim_asm.S), which swaps
+ * x18 to the host value first — Fedora guest code allocates x18, host
+ * C must not run with a guest x18. */
+void lp_guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
     if (!g_guest_active) {
         signal(sig, SIG_DFL);
         raise(sig);
@@ -707,6 +1879,33 @@ static void guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
     siglongjmp(g_exit_jmp, 3);
 }
 
+
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+extern void lp_signal_entry(int sig, siginfo_t *info, void *uctx);
+#endif
+static void lp_install_guest_handlers(struct sigaction olds[4]) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+    sa.sa_sigaction = lp_signal_entry;
+#else
+    sa.sa_sigaction = lp_guest_signal_handler;
+#endif
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGILL, &sa, &olds[0]);
+    sigaction(SIGSEGV, &sa, &olds[1]);
+    sigaction(SIGBUS, &sa, &olds[2]);
+    /* Guest brk (glibc trap/abort paths) must report, not kill the app. */
+    sigaction(SIGTRAP, &sa, &olds[3]);
+}
+static void lp_restore_handlers(struct sigaction olds[4]) {
+    sigaction(SIGILL, &olds[0], NULL);
+    sigaction(SIGSEGV, &olds[1], NULL);
+    sigaction(SIGBUS, &olds[2], NULL);
+    sigaction(SIGTRAP, &olds[3], NULL);
+}
+
 /* Implemented in shim_asm.S (arm64). On other hosts (unit tests) the
  * guest is never entered; these are only referenced on arm64. */
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
@@ -741,12 +1940,11 @@ static void trap_guard_handler(int sig) {
  * Returns 0 on success; on failure returns -1 and fills err. */
 static int lp_acquire_region(size_t need, char *err, size_t errlen) {
     if (g_rx && g_region_sz >= need) return 0; /* cached, one-shot */
-    if (g_rx) {
-        snprintf(err, errlen,
-                 "cached executable region too small (%zu < %zu); "
-                 "restart the app and re-enable JIT", g_region_sz, need);
-        return -1;
-    }
+    /* Cached region too small (e.g. Gate 1 ran first, Gate 2 needs
+     * 14MB): fall through and prepare a fresh, bigger region. The old
+     * region is leaked (never unmapped; TXM regions cannot be safely
+     * recycled) and globals are only replaced on success. This needs
+     * the debugger attached again, which the checks below enforce. */
     size_t size = (need + 16383) & ~(size_t)16383;
 
     /* 1. MAP_JIT (macOS / dynamic-codesigning). EPERM on TXM iOS. */
@@ -844,17 +2042,214 @@ static int lp_acquire_region(size_t need, char *err, size_t errlen) {
     return -1;
 }
 
-lp_result lp_run_guest(const char *elf_path) {
-    lp_result r;
-    memset(&r, 0, sizeof r);
+/* ---------- arena / trampoline allocation + patching (Gate 2) ---------- */
+static int lp_in_region(uintptr_t addr, size_t len) {
+    return g_rx && addr >= (uintptr_t)g_rx &&
+           addr + len >= addr &&
+           addr + len <= (uintptr_t)g_rx + g_region_sz;
+}
+static unsigned char *lp_rx_to_rw(uintptr_t rx_addr) {
+    return g_rw + (rx_addr - (uintptr_t)g_rx);
+}
+/* Host writes into the region: MAP_JIT needs the write-protect toggle,
+ * the mprotect method needs the whole region flipped RW (it is RX
+ * while the guest runs; library loading happens inside the shim, so
+ * flip, write, flip back). TXM alias is always writable. */
+static void lp_region_write_begin(void) {
+#ifdef __APPLE__
+    if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(0);
+    if (g_method == LP_M_MPROTECT)
+        mprotect(g_rx, g_region_sz, PROT_READ | PROT_WRITE);
+#endif
+}
+static void lp_region_write_end(uintptr_t rx_addr, size_t len) {
+#ifdef __APPLE__
+    if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(1);
+    if (g_method == LP_M_MPROTECT)
+        mprotect(g_rx, g_region_sz, PROT_READ | PROT_EXEC);
+    if (rx_addr && len) sys_icache_invalidate((void *)rx_addr, len);
+#else
+    (void)rx_addr; (void)len;
+#endif
+}
+
+static uintptr_t lp_arena_alloc(size_t len, size_t align) {
+    size_t off = (g_arena_off + align - 1) & ~(align - 1);
+    if (off + len > LP_ARENA_SZ || off + len < off) return 0;
+    g_arena_off = off + len;
+    return (uintptr_t)g_rx + off;
+}
+static unsigned char *lp_tramp_alloc(size_t len, uint64_t *rx_out) {
+    size_t off = (g_tramp_off + 7) & ~(size_t)7;
+    if (off + len > LP_TRAMP_AREA) return NULL;
+    g_tramp_off = off + len;
+    *rx_out = (uint64_t)(uintptr_t)(g_rx + LP_ARENA_SZ + off);
+    return g_rw + LP_ARENA_SZ + off;
+}
+
+static void lp_host_map_track(uintptr_t addr, size_t len) {
+    if (g_host_maps_n < LP_MAX_HOST_MAPS) {
+        g_host_maps[g_host_maps_n].addr = addr;
+        g_host_maps[g_host_maps_n].len = len;
+        g_host_maps_n++;
+    }
+}
+static int lp_host_map_known(uintptr_t addr) {
+    for (int i = 0; i < g_host_maps_n; i++)
+        if (addr >= g_host_maps[i].addr &&
+            addr < g_host_maps[i].addr + g_host_maps[i].len)
+            return 1;
+    return 0;
+}
+
+/* Patch every svc #0 and TPIDR_EL0 site in [rx_addr, rx_addr+len)
+ * (host writes via rw_ptr) to a fresh trampoline. Caller must have
+ * called lp_region_write_begin. Returns 0 on success, -1 if the
+ * trampoline area is exhausted or a branch is out of range. */
+static int lp_patch_range(uintptr_t rx_addr, unsigned char *rw_ptr,
+                          size_t len) {
+    uint32_t *text = (uint32_t *)rw_ptr;
+    for (size_t j = 0; j + 4 <= len; j += 4) {
+        uint32_t instr = text[j / 4];
+        uint64_t site = (uint64_t)rx_addr + j;
+        uint32_t sysreg_repl;
+        if (lp_patch_sysreg(instr, &sysreg_repl)) {
+            text[j / 4] = sysreg_repl;
+            g_patched_sysreg++;
+        } else if (lp_is_tpidr(instr)) {
+            uint64_t stub_rx;
+            unsigned char *stub = lp_tramp_alloc(LP_TPIDR_TRAMP_SZ, &stub_rx);
+            if (!stub) return -1;
+            if (!lp_build_tpidr_trampoline(
+                    stub, stub_rx, site + 4,
+                    (uint64_t)(uintptr_t)&g_guest_tpidr, instr))
+                return -1;
+            uint32_t b = lp_encode_b(site, stub_rx);
+            if (!b) return -1;
+            text[j / 4] = b;
+            g_patched_tpidr++;
+        } else if (instr == LP_SVC_ENCODING) {
+            uint64_t stub_rx;
+            unsigned char *stub = lp_tramp_alloc(LP_TRAMP_SZ, &stub_rx);
+            if (!stub) return -1;
+            uint64_t entry_addr = 0;
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+            entry_addr = (uint64_t)(uintptr_t)&lp_shim_entry;
+#endif
+            lp_build_trampoline(stub, site + 4, entry_addr);
+            uint32_t b = lp_encode_b(site, stub_rx);
+            if (!b) return -1;
+            text[j / 4] = b;
+            g_patched_svc++;
+        }
+    }
+    return 0;
+}
+
+/* Reset all per-run guest state. */
+static void lp_reset_run_state(void) {
+    free(g_out.buf); free(g_log.buf);
     g_out = (sbuf){0}; g_log = (sbuf){0};
     g_exit_code = 0; g_guest_signal = 0;
     g_crumb_region = g_crumb_bias = g_crumb_lo = g_crumb_entry = 0;
     g_last_syscall_nr = -1; g_syscall_count = 0;
     g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
     g_last_fault_addr = 0; g_last_fault_instr = 0;
+    g_emulated_faults = 0;
     snprintf(g_smoke_result, sizeof g_smoke_result, "smoke: not run");
     g_guest_tpidr = 0; g_tpidr_sites = 0; g_last_fault_tpidr_raw = 0;
+    g_arena_off = 0; g_tramp_off = 0;
+    g_patched_svc = 0; g_patched_tpidr = 0; g_patched_sysreg = 0;
+    g_host_maps_n = 0;
+    lp_fds_reset();
+    snprintf(g_cwd, sizeof g_cwd, "/");
+    g_guest_exe[0] = 0;
+}
+
+/* Hand-written asm smoke guest at region offset smoke_off: proves
+ * entry jump + RX execution + shim entry/return before real guest
+ * startup confuses the diagnosis. Sets g_smoke_result; returns 1 on
+ * PASS. Restores output/log/counters it polluted. */
+static int lp_run_smoke(size_t smoke_off) {
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+    unsigned char *smoke_rw = g_rw + smoke_off;
+    uint64_t smoke_rx = (uint64_t)(uintptr_t)(g_rx + smoke_off);
+    lp_region_write_begin();
+    memset(smoke_rw, 0, PAGE_SZ);
+    lp_build_smoke(smoke_rw, smoke_rx,
+                   (uint64_t)(uintptr_t)&lp_shim_entry);
+    lp_region_write_end((uintptr_t)smoke_rx, PAGE_SZ);
+    unsigned char *sstack = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct sigaction olds[4];
+    lp_install_guest_handlers(olds);
+    g_emulated_faults = 0;
+    g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
+    g_last_fault_addr = 0; g_last_fault_instr = 0;
+    int sjump = sigsetjmp(g_exit_jmp, 1);
+    if (sjump == 0) {
+        g_guest_active = 1;
+        lp_enter_guest((void *)(uintptr_t)smoke_rx, sstack + 65536);
+        g_guest_active = 0;
+        snprintf(g_smoke_result, sizeof g_smoke_result,
+                 "smoke: FAIL returned without exit (entry=0x%lx)",
+                 (unsigned long)smoke_rx);
+    } else if (sjump == 2 && g_exit_code == 42 &&
+               g_out.buf && strstr(g_out.buf, "smoke-ok")) {
+        snprintf(g_smoke_result, sizeof g_smoke_result,
+                 "smoke: PASS (write+exit via shim, entry=0x%lx)",
+                 (unsigned long)smoke_rx);
+    } else if (sjump == 2) {
+        snprintf(g_smoke_result, sizeof g_smoke_result,
+                 "smoke: FAIL exit=%d output=\"%s\"",
+                 g_exit_code, g_out.buf ? g_out.buf : "");
+    } else {
+        snprintf(g_smoke_result, sizeof g_smoke_result,
+                 "smoke: FAIL signal %d pc=0x%lx lr=0x%lx sp=0x%lx "
+                 "fault=0x%lx instr=0x%08x",
+                 (int)g_guest_signal,
+                 (unsigned long)g_last_fault_pc,
+                 (unsigned long)g_last_fault_lr,
+                 (unsigned long)g_last_fault_sp,
+                 (unsigned long)g_last_fault_addr, g_last_fault_instr);
+    }
+    g_guest_active = 0;
+    lp_restore_handlers(olds);
+    if (sstack != MAP_FAILED) munmap(sstack, 65536);
+    free(g_out.buf); free(g_log.buf);
+    g_out = (sbuf){0}; g_log = (sbuf){0};
+    g_exit_code = 0; g_guest_signal = 0;
+    g_last_syscall_nr = -1; g_syscall_count = 0; g_guest_tpidr = 0;
+    g_emulated_faults = 0;
+    lp_fds_reset();
+    return strncmp(g_smoke_result, "smoke: PASS", 11) == 0;
+#else
+    (void)smoke_off;
+    snprintf(g_smoke_result, sizeof g_smoke_result,
+             "smoke: not run (host build)");
+    return 0;
+#endif
+}
+
+/* Shared heap (brk) setup: 64MB plain RW, reset per run. */
+static int lp_heap_reset(char *err, size_t errlen) {
+    static unsigned char *heap;
+    if (!heap) heap = mmap(NULL, 64u << 20, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (heap == MAP_FAILED) {
+        snprintf(err, errlen, "heap mmap failed: %s", strerror(errno));
+        return -1;
+    }
+    g_heap_base = (uintptr_t)heap;
+    g_heap_end = g_heap_base + (64u << 20);
+    g_brk = g_heap_base;
+    return 0;
+}
+
+lp_result lp_run_guest(const char *elf_path) {
+    lp_result r;
+    memset(&r, 0, sizeof r);
+    lp_reset_run_state();
 
     FILE *f = fopen(elf_path, "rb");
     if (!f) { snprintf(r.error, sizeof r.error, "cannot open guest ELF: %s", strerror(errno)); goto done; }
@@ -952,88 +2347,15 @@ lp_result lp_run_guest(const char *elf_path) {
     /* Smoke guest first, in the extra page after the trampolines:
      * proves entry jump + RX execution + shim entry/return before musl
      * startup gets a chance to confuse the diagnosis. */
+    if (!lp_run_smoke(image_sz + tramp_sz)) {
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
-    {
-        size_t smoke_off = image_sz + tramp_sz;
-        unsigned char *smoke_rw = g_rw + smoke_off;
-        uint64_t smoke_rx = (uint64_t)(uintptr_t)(g_rx + smoke_off);
-#ifdef __APPLE__
-        if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(0);
-        if (g_method == LP_M_MPROTECT)
-            mprotect(g_rx, g_region_sz, PROT_READ | PROT_WRITE);
+        snprintf(r.error, sizeof r.error,
+                 "smoke guest failed, musl guest not attempted: %s",
+                 g_smoke_result);
+        free(elf);
+        goto done;
 #endif
-        memset(smoke_rw, 0, PAGE_SZ);
-        lp_build_smoke(smoke_rw, smoke_rx,
-                       (uint64_t)(uintptr_t)&lp_shim_entry);
-#ifdef __APPLE__
-        if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(1);
-        if (g_method == LP_M_MPROTECT)
-            mprotect(g_rx, g_region_sz, PROT_READ | PROT_EXEC);
-        sys_icache_invalidate(g_rx + smoke_off, PAGE_SZ);
-#endif
-        unsigned char *sstack = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
-                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        struct sigaction ssa, sold_ill, sold_segv, sold_bus;
-        memset(&ssa, 0, sizeof ssa);
-        ssa.sa_sigaction = guest_signal_handler;
-        ssa.sa_flags = SA_SIGINFO;
-        sigemptyset(&ssa.sa_mask);
-        sigaction(SIGILL, &ssa, &sold_ill);
-        sigaction(SIGSEGV, &ssa, &sold_segv);
-        sigaction(SIGBUS, &ssa, &sold_bus);
-        g_emulated_faults = 0;
-        g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
-        g_last_fault_addr = 0; g_last_fault_instr = 0;
-        int sjump = sigsetjmp(g_exit_jmp, 1);
-        if (sjump == 0) {
-            g_guest_active = 1;
-            lp_enter_guest((void *)(uintptr_t)smoke_rx,
-                           sstack + 65536);
-            g_guest_active = 0;
-            snprintf(g_smoke_result, sizeof g_smoke_result,
-                     "smoke: FAIL returned without exit (entry=0x%lx)",
-                     (unsigned long)smoke_rx);
-        } else if (sjump == 2 && g_exit_code == 42 &&
-                   g_out.buf && strstr(g_out.buf, "smoke-ok")) {
-            snprintf(g_smoke_result, sizeof g_smoke_result,
-                     "smoke: PASS (write+exit via shim, entry=0x%lx)",
-                     (unsigned long)smoke_rx);
-        } else if (sjump == 2) {
-            snprintf(g_smoke_result, sizeof g_smoke_result,
-                     "smoke: FAIL exit=%d output=\"%s\"",
-                     g_exit_code, g_out.buf ? g_out.buf : "");
-        } else {
-            snprintf(g_smoke_result, sizeof g_smoke_result,
-                     "smoke: FAIL signal %d pc=0x%lx lr=0x%lx sp=0x%lx "
-                     "fault=0x%lx instr=0x%08x",
-                     (int)g_guest_signal,
-                     (unsigned long)g_last_fault_pc,
-                     (unsigned long)g_last_fault_lr,
-                     (unsigned long)g_last_fault_sp,
-                     (unsigned long)g_last_fault_addr, g_last_fault_instr);
-        }
-        g_guest_active = 0;
-        sigaction(SIGILL, &sold_ill, NULL);
-        sigaction(SIGSEGV, &sold_segv, NULL);
-        sigaction(SIGBUS, &sold_bus, NULL);
-        if (sstack != MAP_FAILED) munmap(sstack, 65536);
-        /* Smoke output/log/syscall counts must not pollute the guest's. */
-        free(g_out.buf); free(g_log.buf);
-        g_out = (sbuf){0}; g_log = (sbuf){0};
-        g_exit_code = 0; g_guest_signal = 0;
-        g_last_syscall_nr = -1; g_syscall_count = 0; g_guest_tpidr = 0;
-        if (strncmp(g_smoke_result, "smoke: PASS", 11) != 0) {
-            snprintf(r.error, sizeof r.error,
-                     "smoke guest failed, musl guest not attempted: %s",
-                     g_smoke_result);
-            free(elf);
-            goto done;
-        }
     }
-#else
-    snprintf(g_smoke_result, sizeof g_smoke_result,
-             "smoke: not run (host build)");
-#endif
 #ifdef __APPLE__
     if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(0); /* writable */
     if (g_method == LP_M_MPROTECT)
@@ -1052,17 +2374,10 @@ lp_result lp_run_guest(const char *elf_path) {
     }
 
     /* Heap is plain RW memory, separate from the executable region. */
-    static unsigned char *heap;
-    if (!heap) heap = mmap(NULL, HEAP_SZ, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (heap == MAP_FAILED) {
-        snprintf(r.error, sizeof r.error, "heap mmap failed: %s", strerror(errno));
+    if (lp_heap_reset(r.error, sizeof r.error) != 0) {
         free(elf);
         goto done;
     }
-    g_heap_base = (uintptr_t)heap;
-    g_heap_end = g_heap_base + HEAP_SZ;
-    g_brk = g_heap_base;
 
     /* Patch svc sites -> per-site trampolines.
      * Trampoline: ldr x17, ret_addr; ldr x16, shim_entry; br x16;
@@ -1178,14 +2493,8 @@ lp_result lp_run_guest(const char *elf_path) {
     g_last_fault_addr = 0; g_last_fault_instr = 0; g_last_fault_pc = 0;
 
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
-    struct sigaction sa, old_ill, old_segv, old_bus;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = guest_signal_handler;
-    sa.sa_flags = SA_SIGINFO;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGILL, &sa, &old_ill);
-    sigaction(SIGSEGV, &sa, &old_segv);
-    sigaction(SIGBUS, &sa, &old_bus);
+    struct sigaction olds[4];
+    lp_install_guest_handlers(olds);
 
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -1222,9 +2531,7 @@ lp_result lp_run_guest(const char *elf_path) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     r.seconds = (double)(t1.tv_sec - t0.tv_sec) +
                 (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
-    sigaction(SIGILL, &old_ill, NULL);
-    sigaction(SIGSEGV, &old_segv, NULL);
-    sigaction(SIGBUS, &old_bus, NULL);
+    lp_restore_handlers(olds);
 #else
     snprintf(r.error, sizeof r.error, "guest entry only supported on arm64 host");
 #endif
@@ -1252,6 +2559,348 @@ done:
              (unsigned long)g_last_fault_addr, g_last_fault_instr,
              g_tpidr_sites, (unsigned long)g_guest_tpidr,
              (unsigned long)g_last_fault_tpidr_raw);
+    r.output = g_out.buf ? g_out.buf : strdup("");
+    r.syscall_log = g_log.buf ? g_log.buf : strdup("");
+    return r;
+}
+
+/* ---------- Gate 2: dynamic glibc command runner ---------- */
+typedef struct {
+    unsigned char *elf;
+    size_t elf_sz;
+    uint64_t entry, phoff;
+    uint16_t phentsize, phnum;
+    uint64_t lo, hi;            /* PT_LOAD span, page-rounded */
+    char interp[256];           /* PT_INTERP string, "" if none */
+    uintptr_t bias;             /* rx_addr - lo */
+    uintptr_t phdr_va;          /* guest VA of program headers */
+} lp_image;
+
+static int lp_image_read(const char *host_path, lp_image *img,
+                         char *err, size_t errlen) {
+    memset(img, 0, sizeof *img);
+    FILE *f = fopen(host_path, "rb");
+    if (!f) {
+        snprintf(err, errlen, "cannot open %s: %s", host_path,
+                 strerror(errno));
+        return -1;
+    }
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    img->elf = malloc((size_t)fsz);
+    img->elf_sz = (size_t)fsz;
+    if (fread(img->elf, 1, (size_t)fsz, f) != (size_t)fsz) {
+        fclose(f);
+        snprintf(err, errlen, "short read on %s", host_path);
+        return -1;
+    }
+    fclose(f);
+    const unsigned char *elf = img->elf;
+    if (fsz < 64 || memcmp(elf, "\x7f""ELF", 4) != 0 ||
+        elf[4] != 2 || elf[5] != 1) {
+        snprintf(err, errlen, "%s is not a 64-bit little-endian ELF",
+                 host_path);
+        return -1;
+    }
+    uint16_t e_type = rd16(elf + 16), e_machine = rd16(elf + 18);
+    if (e_machine != 183 || e_type != 3) {
+        snprintf(err, errlen,
+                 "%s is not an aarch64 ET_DYN executable (type=%u "
+                 "machine=%u)", host_path, e_type, e_machine);
+        return -1;
+    }
+    img->entry = rd64(elf + 24);
+    img->phoff = rd64(elf + 32);
+    img->phentsize = rd16(elf + 54);
+    img->phnum = rd16(elf + 56);
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < img->phnum; i++) {
+        const unsigned char *ph = elf + img->phoff +
+                                  (size_t)i * img->phentsize;
+        uint32_t type = rd32(ph);
+        if (type == 1) { /* PT_LOAD */
+            uint64_t va = rd64(ph + 16), memsz = rd64(ph + 40);
+            if (va < lo) lo = va;
+            if (va + memsz > hi) hi = va + memsz;
+        } else if (type == 3) { /* PT_INTERP */
+            uint64_t off = rd64(ph + 8), filesz = rd64(ph + 32);
+            size_t n = filesz < sizeof img->interp - 1
+                           ? (size_t)filesz : sizeof img->interp - 1;
+            memcpy(img->interp, elf + off, n);
+            img->interp[n] = 0;
+        }
+    }
+    if (lo == UINT64_MAX) {
+        snprintf(err, errlen, "%s has no PT_LOAD segments", host_path);
+        return -1;
+    }
+    img->lo = lo & ~(uint64_t)16383;
+    img->hi = (hi + 16383) & ~(uint64_t)16383;
+    return 0;
+}
+
+/* Load an image into the arena, copy segments, patch exec segments.
+ * Returns 0 on success. */
+static int lp_image_load(lp_image *img, const char *what,
+                         char *err, size_t errlen) {
+    size_t span = (size_t)(img->hi - img->lo);
+    uintptr_t base = lp_arena_alloc(span, 65536);
+    if (!base) {
+        snprintf(err, errlen, "arena exhausted loading %s (%zu bytes)",
+                 what, span);
+        return -1;
+    }
+    img->bias = base - (uintptr_t)img->lo;
+    unsigned char *rw_base = lp_rx_to_rw(base);
+    lp_region_write_begin();
+    memset(rw_base, 0, span);
+    for (int i = 0; i < img->phnum; i++) {
+        const unsigned char *ph = img->elf + img->phoff +
+                                  (size_t)i * img->phentsize;
+        if (rd32(ph) != 1) continue;
+        uint64_t off = rd64(ph + 8), va = rd64(ph + 16);
+        uint64_t filesz = rd64(ph + 32);
+        unsigned char *dst = lp_rx_to_rw((uintptr_t)(va + img->bias));
+        memcpy(dst, img->elf + off, (size_t)filesz);
+    }
+    /* Program header guest VA: PT_PHDR if present, else lo+phoff. */
+    img->phdr_va = (uintptr_t)(img->lo + img->phoff + img->bias);
+    for (int i = 0; i < img->phnum; i++) {
+        const unsigned char *ph = img->elf + img->phoff +
+                                  (size_t)i * img->phentsize;
+        if (rd32(ph) == 6) /* PT_PHDR */
+            img->phdr_va = (uintptr_t)(rd64(ph + 16) + img->bias);
+    }
+    for (int i = 0; i < img->phnum; i++) {
+        const unsigned char *ph = img->elf + img->phoff +
+                                  (size_t)i * img->phentsize;
+        if (rd32(ph) != 1 || !(rd32(ph + 4) & 1)) continue;
+        uint64_t va = rd64(ph + 16), filesz = rd64(ph + 32);
+        uintptr_t rx = (uintptr_t)(va + img->bias);
+        if (lp_patch_range(rx, lp_rx_to_rw(rx), (size_t)filesz) != 0) {
+            lp_region_write_end(base, span);
+            snprintf(err, errlen,
+                     "svc/TPIDR patching failed for %s (trampoline area "
+                     "exhausted or branch out of range)", what);
+            return -1;
+        }
+    }
+    lp_region_write_end(base, span);
+    return 0;
+}
+
+lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
+                         const char *const *argv, int argc) {
+    lp_result r;
+    memset(&r, 0, sizeof r);
+    lp_reset_run_state();
+    lp_vfs_set_root(rootfs_path);
+    snprintf(g_guest_exe, sizeof g_guest_exe, "%s", guest_path);
+
+    char host_main[1200];
+    if (lp_vfs_translate(guest_path, host_main, sizeof host_main) != 0) {
+        snprintf(r.error, sizeof r.error, "bad guest path %s", guest_path);
+        goto done;
+    }
+    lp_image main_img, interp_img;
+    int have_interp = 0;
+    if (lp_image_read(host_main, &main_img, r.error, sizeof r.error) != 0)
+        goto done;
+    if (!main_img.interp[0]) {
+        snprintf(r.error, sizeof r.error,
+                 "%s has no PT_INTERP (not a dynamic glibc binary)",
+                 guest_path);
+        free(main_img.elf);
+        goto done;
+    }
+    char host_interp[1200];
+    if (lp_vfs_translate(main_img.interp, host_interp,
+                         sizeof host_interp) != 0 ||
+        lp_image_read(host_interp, &interp_img, r.error,
+                      sizeof r.error) != 0) {
+        free(main_img.elf);
+        goto done;
+    }
+    have_interp = 1;
+
+    if (lp_acquire_region(LP_REGION_NEED, r.error, sizeof r.error) != 0) {
+        free(main_img.elf); free(interp_img.elf);
+        goto done;
+    }
+    snprintf(r.method, sizeof r.method, "%s", lp_method_name(g_method));
+    g_crumb_region = (uintptr_t)g_rx;
+
+    if (!lp_run_smoke(LP_ARENA_SZ + LP_TRAMP_AREA)) {
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+        snprintf(r.error, sizeof r.error,
+                 "smoke guest failed, command not attempted: %s",
+                 g_smoke_result);
+        free(main_img.elf); free(interp_img.elf);
+        goto done;
+#endif
+    }
+
+    if (lp_image_load(&main_img, guest_path, r.error, sizeof r.error) != 0 ||
+        lp_image_load(&interp_img, main_img.interp, r.error,
+                      sizeof r.error) != 0) {
+        free(main_img.elf); free(interp_img.elf);
+        goto done;
+    }
+    g_crumb_bias = main_img.bias;
+    g_crumb_lo = (uintptr_t)main_img.lo;
+    uintptr_t entry = (uintptr_t)(interp_img.entry + interp_img.bias);
+    g_crumb_entry = entry;
+
+    if (lp_heap_reset(r.error, sizeof r.error) != 0) {
+        free(main_img.elf); free(interp_img.elf);
+        goto done;
+    }
+
+    /* Guest stack: strings at top, then argc/argv/envp/auxv words. */
+    unsigned char *stack = mmap(NULL, STACK_SZ, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) {
+        snprintf(r.error, sizeof r.error, "stack mmap failed: %s",
+                 strerror(errno));
+        free(main_img.elf); free(interp_img.elf);
+        goto done;
+    }
+    static const char *envp[] = {
+        "PATH=/usr/bin:/bin", "HOME=/home/user", "USER=user",
+        "LOGNAME=user", "TERM=dumb", "LANG=C", "PWD=/",
+        "SHELL=/bin/sh", NULL,
+    };
+    int envc = 0;
+    while (envp[envc]) envc++;
+    uintptr_t sp = (uintptr_t)stack + STACK_SZ;
+    uintptr_t argv_addr[32], env_addr[16];
+    if (argc > 32) argc = 32;
+    for (int i = argc - 1; i >= 0; i--) {
+        size_t l = strlen(argv[i]) + 1;
+        sp -= l;
+        memcpy((void *)sp, argv[i], l);
+        argv_addr[i] = sp;
+    }
+    for (int i = envc - 1; i >= 0; i--) {
+        size_t l = strlen(envp[i]) + 1;
+        sp -= l;
+        memcpy((void *)sp, envp[i], l);
+        env_addr[i] = sp;
+    }
+    sp -= 16;
+    for (int i = 0; i < 16; i++)
+        ((unsigned char *)sp)[i] = (unsigned char)(rand() & 0xff);
+    uintptr_t random_addr = sp;
+    sp &= ~(uintptr_t)15;
+    uint64_t words[96];
+    int w = 0;
+    words[w++] = (uint64_t)argc;
+    for (int i = 0; i < argc; i++) words[w++] = argv_addr[i];
+    words[w++] = 0;
+    for (int i = 0; i < envc; i++) words[w++] = env_addr[i];
+    words[w++] = 0;
+    words[w++] = 3;  words[w++] = main_img.phdr_va;              /* AT_PHDR */
+    words[w++] = 4;  words[w++] = main_img.phentsize;            /* AT_PHENT */
+    words[w++] = 5;  words[w++] = main_img.phnum;                /* AT_PHNUM */
+    words[w++] = 6;  words[w++] = 16384;                         /* AT_PAGESZ */
+    words[w++] = 7;  words[w++] = interp_img.bias +
+                                  (uintptr_t)interp_img.lo;      /* AT_BASE */
+    words[w++] = 9;  words[w++] = main_img.entry + main_img.bias;/* AT_ENTRY */
+    words[w++] = 11; words[w++] = 1000;                          /* AT_UID */
+    words[w++] = 12; words[w++] = 1000;                          /* AT_EUID */
+    words[w++] = 13; words[w++] = 1000;                          /* AT_GID */
+    words[w++] = 14; words[w++] = 1000;                          /* AT_EGID */
+    words[w++] = 17; words[w++] = 100;                           /* AT_CLKTCK */
+    /* AT_HWCAP: FP|ASIMD|EVTSTRM|AES|PMULL|SHA1|SHA2|CRC32 only.
+     * ATOMICS/SVE/MTE/BTI/PAC deliberately omitted: glibc IFUNCs then
+     * pick LL/SC atomics (emulated) and plain NEON string routines,
+     * no DC ZVA / SVE paths the fault emulator does not cover. */
+    words[w++] = 16; words[w++] = 0xff;                          /* AT_HWCAP */
+    words[w++] = 26; words[w++] = 0;                             /* AT_HWCAP2 */
+    words[w++] = 23; words[w++] = 0;                             /* AT_SECURE */
+    words[w++] = 25; words[w++] = random_addr;                   /* AT_RANDOM */
+    words[w++] = 31; words[w++] = argv_addr[0];                  /* AT_EXECFN */
+    words[w++] = 0;  words[w++] = 0;                             /* AT_NULL */
+    sp -= (uintptr_t)w * 8;
+    sp &= ~(uintptr_t)15;
+    memcpy((void *)sp, words, (size_t)w * 8);
+
+    free(main_img.elf);
+    if (have_interp) free(interp_img.elf);
+    g_emulated_faults = 0;
+    g_last_fault_addr = 0; g_last_fault_instr = 0; g_last_fault_pc = 0;
+
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+    struct sigaction olds[4];
+    lp_install_guest_handlers(olds);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int jump = sigsetjmp(g_exit_jmp, 1);
+    if (jump == 0) {
+        g_guest_active = 1;
+        lp_enter_guest((void *)entry, (void *)sp);
+        g_guest_active = 0;
+        snprintf(r.error, sizeof r.error,
+                 "guest returned without calling exit");
+    } else if (jump == 2) {
+        r.ok = 1;
+        r.exit_code = g_exit_code;
+    } else {
+        snprintf(r.error, sizeof r.error,
+                 "guest trapped with signal %d (%s) at pc=0x%lx "
+                 "lr=0x%lx sp=0x%lx instr=0x%08x fault_addr=0x%lx "
+                 "after %d emulated faults, %ld syscalls "
+                 "(last: %s/%ld). Entry (ld.so) was 0x%lx, region 0x%lx, "
+                 "arena used %zu bytes, patched svc=%d tpidr=%d.",
+                 (int)g_guest_signal, strsignal((int)g_guest_signal),
+                 (unsigned long)g_last_fault_pc,
+                 (unsigned long)g_last_fault_lr,
+                 (unsigned long)g_last_fault_sp, g_last_fault_instr,
+                 (unsigned long)g_last_fault_addr, (int)g_emulated_faults,
+                 (long)g_syscall_count,
+                 g_last_syscall_nr >= 0 ? sys_name(g_last_syscall_nr) : "none",
+                 (long)g_last_syscall_nr,
+                 (unsigned long)g_crumb_entry,
+                 (unsigned long)g_crumb_region,
+                 g_arena_off, g_patched_svc, g_patched_tpidr);
+    }
+    g_guest_active = 0;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    r.seconds = (double)(t1.tv_sec - t0.tv_sec) +
+                (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    lp_restore_handlers(olds);
+#else
+    snprintf(r.error, sizeof r.error,
+             "guest entry only supported on arm64 host");
+#endif
+    munmap(stack, STACK_SZ);
+    r.svc_sites = g_patched_svc;
+    g_tpidr_sites = g_patched_tpidr;
+    r.emulated_faults = (int)g_emulated_faults;
+    lp_fds_reset();
+done:
+    snprintf(r.smoke, sizeof r.smoke, "%s", g_smoke_result);
+    snprintf(r.breadcrumbs, sizeof r.breadcrumbs,
+             "cmd=%s region=0x%lx size=%zu arena_used=%zu tramp_used=%zu "
+             "entry_ldso=0x%lx patched_svc=%d patched_tpidr=%d patched_sysreg=%d "
+             "syscalls=%ld last_syscall=%s/%ld emulated_faults=%d "
+             "fault_pc=0x%lx fault_lr=0x%lx fault_sp=0x%lx "
+             "fault_addr=0x%lx fault_instr=0x%08x guest_tpidr=0x%lx "
+             "raw_tpidr=0x%lx cwd=%s",
+             guest_path, (unsigned long)g_crumb_region, g_region_sz,
+             g_arena_off, g_tramp_off,
+             (unsigned long)g_crumb_entry, g_patched_svc, g_patched_tpidr,
+             g_patched_sysreg,
+             (long)g_syscall_count,
+             g_last_syscall_nr >= 0 ? sys_name(g_last_syscall_nr) : "none",
+             (long)g_last_syscall_nr, (int)g_emulated_faults,
+             (unsigned long)g_last_fault_pc,
+             (unsigned long)g_last_fault_lr,
+             (unsigned long)g_last_fault_sp,
+             (unsigned long)g_last_fault_addr, g_last_fault_instr,
+             (unsigned long)g_guest_tpidr,
+             (unsigned long)g_last_fault_tpidr_raw, g_cwd);
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
     return r;
