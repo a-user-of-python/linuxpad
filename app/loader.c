@@ -100,7 +100,7 @@ static uint32_t lp_cs_status(void) {
 static int lp_entitlement_bool(const char *name) {
     typedef void *(*create_fn)(void *);
     typedef void *(*copy_fn)(void *, const void *, void *);
-    typedef const void *(*cfstr_fn)(const char *, int);
+    typedef const void *(*cfstr_fn)(void *, const char *, int);
     static create_fn create; static copy_fn copyv; static cfstr_fn cfstr;
     static void *cf_true;
     static int looked;
@@ -121,7 +121,7 @@ static int lp_entitlement_bool(const char *name) {
     if (!create || !copyv || !cfstr) return -1;
     void *task = create(NULL);
     if (!task) return -1;
-    const void *key = cfstr(name, 0x08000100 /* kCFStringEncodingUTF8 */);
+    const void *key = cfstr(NULL, name, 0x08000100 /* kCFStringEncodingUTF8 */);
     void *val = copyv(task, key, NULL);
     int result = (val != NULL && val == cf_true) ? 1 : 0;
     return result;
