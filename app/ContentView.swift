@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import UIKit
 
 // Gate 1: run a static musl aarch64 ELF natively (JIT-mapped, svc-patched)
 // vs the identical compute compiled into the app. Median of 3 each,
@@ -14,6 +15,8 @@ struct RunOutcome {
     var output: String = ""
     var syscallLog: String = ""
     var error: String = ""
+    var method: String = ""
+    var emulatedFaults: Int = 0
 }
 
 func median(_ xs: [Double]) -> Double {
@@ -24,6 +27,35 @@ func median(_ xs: [Double]) -> Double {
 struct ContentView: View {
     @State private var running = false
     @State private var outcome: RunOutcome? = nil
+    @State private var diagnostics: String = ""
+    @State private var jitNote: String = ""
+
+    func refreshDiagnostics() {
+        var buf = [CChar](repeating: 0, count: 1024)
+        lp_jit_diagnostics(&buf, buf.count)
+        diagnostics = String(cString: buf)
+    }
+
+    // Ask StikDebug to attach its universal.js JIT script to this process.
+    // StikDebug returns to LinuxPad; then tap Run Gate 1 test.
+    func requestJIT() {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.user.linuxpad"
+        var c = URLComponents()
+        c.scheme = "stikdebug"
+        c.host = "enable-jit"
+        c.queryItems = [
+            URLQueryItem(name: "bundle-id", value: bundleID),
+            URLQueryItem(name: "pid", value: String(getpid())),
+            URLQueryItem(name: "script-name", value: "universal.js"),
+        ]
+        guard let url = c.url else { jitNote = "Could not build StikDebug URL."; return }
+        if UIApplication.shared.canOpenURL(url) {
+            jitNote = "Opening StikDebug — approve the JIT request there. It should bring you back here; then tap Run Gate 1 test."
+            UIApplication.shared.open(url)
+        } else {
+            jitNote = "StikDebug not found (stikdebug:// scheme unavailable). Launch LinuxPad from StikDebug's JIT tab with the universal.js script instead."
+        }
+    }
 
     var body: some View {
         ScrollView {
@@ -39,24 +71,44 @@ struct ContentView: View {
                 .font(.title3).bold()
                 .disabled(running)
 
+                Button("Request JIT from StikDebug") { requestJIT() }
+                    .font(.title3)
+                if !jitNote.isEmpty {
+                    Text(jitNote).font(.body)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("JIT diagnostics").font(.headline)
+                        Button("Refresh") { refreshDiagnostics() }
+                    }
+                    Text(diagnostics.isEmpty ? "(tap Refresh)" : diagnostics)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                }
+
                 if let o = outcome {
                     if !o.error.isEmpty {
                         Text("Guest did not run")
                             .font(.title2).bold()
                         Text(o.error).font(.body)
+                        if !o.method.isEmpty {
+                            Text("Executable memory method: \(o.method)").font(.body)
+                        }
                     } else {
                         resultsView(o)
                     }
                     section("Guest output", o.output)
                     section("Syscalls shimmed (\(o.svcSites) svc sites patched)", o.syscallLog)
                 } else {
-                    Text("Before running: enable JIT for LinuxPad (StikDebug). Without JIT the guest cannot be mapped executable and the test will say so plainly.")
+                    Text("Before running: tap Request JIT from StikDebug (approve there), or launch LinuxPad from StikDebug\u{2019}s JIT tab with the universal.js script. CS_DEBUGGED above should say YES before the first run.")
                         .font(.body)
                 }
             }
             .padding()
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onAppear { refreshDiagnostics() }
     }
 
     @ViewBuilder
@@ -80,6 +132,7 @@ struct ContentView: View {
                 Text("CHECKSUM MISMATCH — timing is not trustworthy.")
                     .font(.body).bold()
             }
+            Text("Executable memory: \(o.method); emulated guest load/store faults: \(o.emulatedFaults)").font(.body)
             Text("All runs — guest: \(o.guestTimes.map { String(format: "%.3f", $0) }.joined(separator: ", ")) s; native: \(o.nativeTimes.map { String(format: "%.3f", $0) }.joined(separator: ", ")) s")
                 .font(.callout)
         }
@@ -116,6 +169,10 @@ struct ContentView: View {
 
                 var r = elfPath.withCString { lp_run_guest($0) }
                 o.svcSites = Int(r.svc_sites)
+                o.emulatedFaults = Int(r.emulated_faults)
+                o.method = withUnsafeBytes(of: &r.method) { raw in
+                    String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
                 o.output = String(cString: r.output)
                 o.syscallLog = String(cString: r.syscall_log)
                 if r.ok == 0 {
@@ -132,7 +189,7 @@ struct ContentView: View {
                 }
                 free(r.output); free(r.syscall_log)
             }
-            DispatchQueue.main.async { outcome = o; running = false }
+            DispatchQueue.main.async { outcome = o; running = false; refreshDiagnostics() }
         }
     }
 }
