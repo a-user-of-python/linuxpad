@@ -13,7 +13,7 @@ jobs:
 
       - name: Host unit tests (patcher + shim + guest ELF shape)
         run: |
-          clang -O2 -Wall -Wextra -o /tmp/test_patcher \
+          clang -O2 -Wall -Wextra -DLP_HOST_TEST -o /tmp/test_patcher \
             tests/test_patcher.c app/loader.c guest/bench.c
           /tmp/test_patcher guest/guest.elf
 
