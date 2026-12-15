@@ -61,13 +61,19 @@ jobs:
             --entitlements app/LinuxPad.entitlements \
             build/LinuxPad.app
           codesign -dv build/LinuxPad.app 2>&1 | head -5
+          codesign -d --entitlements - build/LinuxPad.app > /tmp/ent.xml
+          cat /tmp/ent.xml
+          grep -q "get-task-allow" /tmp/ent.xml
+          grep -q "com.apple.security.cs.allow-jit" /tmp/ent.xml
+          grep -q "increased-memory-limit" /tmp/ent.xml
+          echo "entitlements embedded: OK"
           mkdir -p build/Payload
           cp -R build/LinuxPad.app build/Payload/
-          cd build && zip -qry "LinuxPad v0.1.ipa" Payload
-          ls -lh "LinuxPad v0.1.ipa"
-          unzip -l "LinuxPad v0.1.ipa"
+          cd build && zip -qry "LinuxPad v0.1.1.ipa" Payload
+          ls -lh "LinuxPad v0.1.1.ipa"
+          unzip -l "LinuxPad v0.1.1.ipa"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LinuxPad-v0.1-unsigned
-          path: build/LinuxPad v0.1.ipa
+          name: LinuxPad-v0.1.1-unsigned
+          path: build/LinuxPad v0.1.1.ipa
