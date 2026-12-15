@@ -14,10 +14,24 @@
 #include <sys/mman.h>
 
 #ifdef __APPLE__
-#include <pthread.h>
+#include <dlfcn.h>
 #ifndef MAP_JIT
 #define MAP_JIT 0x0800
 #endif
+/* pthread_jit_write_protect_np is marked unavailable in iOS SDK headers
+ * though the symbol exists at runtime; resolve it dynamically. If it is
+ * absent, MAP_JIT pages stay as mapped and we proceed (the mapping call
+ * itself is the JIT gate). */
+static void lp_jit_write_protect(int enabled) {
+    typedef void (*fn_t)(int);
+    static fn_t fn;
+    static int looked_up;
+    if (!looked_up) {
+        looked_up = 1;
+        fn = (fn_t)dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+    }
+    if (fn) fn(enabled);
+}
 #endif
 
 /* ---------- small dynamic string buffer ---------- */
@@ -331,7 +345,7 @@ lp_result lp_run_guest(const char *elf_path) {
         goto done;
     }
 #ifdef __APPLE__
-    pthread_jit_write_protect_np(0); /* writable */
+    lp_jit_write_protect(0); /* writable */
 #endif
     uintptr_t bias = (uintptr_t)region - (uintptr_t)lo;
 
@@ -435,7 +449,7 @@ lp_result lp_run_guest(const char *elf_path) {
     memcpy((void *)sp, words, (size_t)w * 8);
 
 #ifdef __APPLE__
-    pthread_jit_write_protect_np(1); /* executable, not writable */
+    lp_jit_write_protect(1); /* executable, not writable */
     __builtin___clear_cache((char *)region, (char *)region + region_sz);
 #endif
 
