@@ -109,10 +109,45 @@ int lp_build_trampoline(unsigned char *stub, uint64_t ret_addr,
 #define LP_TPIDR_TRAMP_SZ 48u
 int lp_is_tpidr(uint32_t instr); /* 1=mrs, 2=msr, 0=neither */
 /* Gate 2: system registers glibc/ld.so read that trap at EL0 on iOS
- * (MIDR_EL1 in init_cpu_features, GCSPR_EL0 shadow-stack, POR_EL0).
- * If instr is one of those mrs/msr sites, write the replacement
- * (mov Xt,#0 for mrs, nop for msr POR) to *out and return 1. */
+ * (MIDR_EL1 in init_cpu_features, GCSPR_EL0 shadow-stack, POR_EL0,
+ * TPIDR2_EL0 SME state). If instr is one of those mrs/msr sites,
+ * write the replacement (mov Xt,#0 for mrs, nop for msr) to *out
+ * and return 1. mrs DCZID_EL0 is replaced with mov Xt,#0x14
+ * (DZP=1: DC ZVA prohibited, block size 64) so glibc/musl memset
+ * never selects the dc zva path -- on device (v0.2.1) ld.so memset
+ * read the real DCZID_EL0, saw ZVA allowed with 64-byte blocks,
+ * and SIGBUSed executing dc zva against the TXM RX region. */
 int lp_patch_sysreg(uint32_t instr, uint32_t *out);
+/* mrs CTR_EL0 sites (glibc sysconf cache sizes, pcre2 clear_cache):
+ * replaced via a constant trampoline (value does not fit movz).
+ * LP_CTR_EL0_VALUE advertises 64-byte I/D lines with IDC+DIC set
+ * (no cache maintenance needed to instruction/data coherence),
+ * consistent with the NOPed dc/ic maintenance below. */
+#define LP_CTR_EL0_VALUE 0x30040004u
+int lp_is_ctr(uint32_t instr);
+#define LP_CONST_TRAMP_SZ 48u
+int lp_build_const_trampoline(unsigned char *stub, uint64_t stub_rx,
+                              uint64_t ret_addr, uint64_t value,
+                              uint32_t instr);
+/* Cache-maintenance / cache-zeroing system instructions. On iOS EL0
+ * these trap (SIGBUS) against the TXM RX region; v0.2.1 device
+ * evidence: ld.so memset dc zva at VA 0x1eee4. Classification is by
+ * exact encoding (mask ~31), never by SYS-op fields alone: the
+ * executable LOAD segment also holds .rodata, and a field-wide
+ * pattern would eventually match a literal-pool word.
+ * Returns 1 for pure maintenance ops (dc cvau/cvac/cvap/cvadp/
+ * civac/ivac/isw/csw/cisw/gva, ic ivau/iallu/ialluis) which the
+ * patcher NOPs -- safe because the host invalidates icache after
+ * patching and the RW alias is the same physical pages, so there
+ * is no guest-visible coherence to maintain. Returns 2 for
+ * dc zva / dc gzva, which are DATA operations (zero a 64-byte
+ * block) and must NOT be NOPed: the patcher branches to a
+ * trampoline that zeroes the block with ordinary stores (which
+ * fault-emulate through the alias on the RX region). */
+int lp_cache_op(uint32_t instr);
+#define LP_ZVA_TRAMP_SZ 64u
+int lp_build_zva_trampoline(unsigned char *stub, uint64_t stub_rx,
+                            uint64_t ret_addr, uint32_t instr);
 int lp_build_tpidr_trampoline(unsigned char *stub, uint64_t stub_rx,
                               uint64_t ret_addr, uint64_t cell_addr,
                               uint32_t instr);

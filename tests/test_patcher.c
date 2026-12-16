@@ -450,6 +450,62 @@ int main(int argc, char **argv) {
               "patch msr POR_EL0 -> nop");
         CHECK(lp_patch_sysreg(0xd53bd040u, &repl) == 0,
               "tpidr site not sysreg-patched");
+        /* v0.2.2: dc zva in ld.so memset SIGBUSed on the TXM RX
+         * region. Encodings verified vs clang/llvm-objdump
+         * (armv9-a+memtag). */
+        CHECK(lp_patch_sysreg(0xd53b00e5u, &repl) == 1 &&
+              repl == 0xd2800285u,
+              "patch mrs DCZID_EL0,x5 -> mov x5,#0x14 (DZP=1)");
+        CHECK(lp_patch_sysreg(0xd53bd0aeu, &repl) == 1 &&
+              repl == 0xd280000eu,
+              "patch mrs TPIDR2_EL0 -> mov x14,#0");
+        CHECK(lp_patch_sysreg(0xd51bd0bfu, &repl) == 1 &&
+              repl == 0xd503201fu,
+              "patch msr TPIDR2_EL0 -> nop");
+        CHECK(lp_is_ctr(0xd53b0021u) == 1 && lp_is_ctr(0xd53b00e0u) == 0,
+              "classify mrs CTR_EL0 only");
+        CHECK(lp_cache_op(0xd50b7423u) == 2, "dc zva,x3 -> emulate");
+        CHECK(lp_cache_op(0xd50b7482u) == 2, "dc gzva,x2 -> emulate");
+        CHECK(lp_cache_op(0xd50b7b22u) == 1, "dc cvau,x2 -> nop");
+        CHECK(lp_cache_op(0xd50b7520u) == 1, "ic ivau,x0 -> nop");
+        CHECK(lp_cache_op(0xd50b7a22u) == 1, "dc cvac -> nop");
+        CHECK(lp_cache_op(0xd50b7e22u) == 1, "dc civac -> nop");
+        CHECK(lp_cache_op(0xd5087622u) == 1, "dc ivac -> nop");
+        CHECK(lp_cache_op(0xd50b7462u) == 1, "dc gva (tags) -> nop");
+        CHECK(lp_cache_op(0xd508751fu) == 1, "ic iallu -> nop");
+        CHECK(lp_cache_op(0xd5033b9fu) == 0, "dsb ish NOT cache-patched");
+        CHECK(lp_cache_op(0xd5033fdfu) == 0, "isb NOT cache-patched");
+        CHECK(lp_cache_op(0xd53bd040u) == 0, "mrs tpidr NOT cache op");
+        CHECK(lp_cache_op(0xd4000001u) == 0, "svc NOT cache op");
+        {
+            unsigned char stub[LP_ZVA_TRAMP_SZ];
+            uint32_t *sw = (uint32_t *)stub;
+            uint64_t stub_rx = 0x100000000ull, ret = stub_rx + 0x10000;
+            CHECK(lp_build_zva_trampoline(stub, stub_rx, ret,
+                                          0xd50b7423u) ==
+                  (int)LP_ZVA_TRAMP_SZ, "build zva trampoline");
+            CHECK(sw[0] == 0xa9bf47f0u, "zva tramp stp x16,x17,[sp,#-16]!");
+            CHECK(sw[1] == 0xaa0303f0u, "zva tramp mov x16,x3");
+            CHECK(sw[2] == 0x927ae610u, "zva tramp and x16,#~63");
+            CHECK(sw[3] == 0xa9007e1fu && sw[6] == 0xa9037e1fu,
+                  "zva tramp stp xzr block stores");
+            CHECK(sw[7] == 0xa8c147f0u, "zva tramp ldp x16,x17,[sp],#16");
+            CHECK(sw[8] == lp_encode_b(stub_rx + 32, ret),
+                  "zva tramp branch back");
+            CHECK(lp_build_zva_trampoline(stub, stub_rx, ret,
+                                          0xd50b7b22u) == 0,
+                  "zva builder refuses dc cvau");
+            unsigned char cstub[LP_CONST_TRAMP_SZ];
+            uint32_t *cw = (uint32_t *)cstub;
+            uint64_t lit = 0;
+            CHECK(lp_build_const_trampoline(cstub, stub_rx, ret,
+                                            LP_CTR_EL0_VALUE,
+                                            0xd53b0021u) ==
+                  (int)LP_CONST_TRAMP_SZ, "build CTR const trampoline");
+            CHECK(cw[0] == 0x58000101u, "CTR tramp ldr x1,[pc,#32]");
+            memcpy(&lit, cstub + 32, 8);
+            CHECK(lit == 0x30040004u, "CTR literal IDC/DIC + 64B lines");
+        }
         CHECK(lp_shim(0, 0, 0, 0, 0, 0, 174) == 1000, "shim getuid 1000");
         char cwd[64];
         long cw = lp_shim((long)(uintptr_t)cwd, sizeof cwd, 0, 0, 0, 0, 17);

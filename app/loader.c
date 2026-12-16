@@ -104,6 +104,7 @@ static size_t g_tramp_off;      /* bump offset inside trampoline area */
 static int g_patched_svc;       /* totals across all images this run */
 static int g_patched_tpidr;
 static int g_patched_sysreg;
+static int g_patched_cache;    /* dc/ic maintenance NOPed + dc zva emulated */
 static char g_rootfs[1024];     /* host path of rootfs slice */
 static char g_cwd[512] = "/";   /* guest cwd */
 static char g_guest_exe[256];   /* guest path of running command */
@@ -1721,15 +1722,101 @@ int lp_patch_sysreg(uint32_t instr, uint32_t *out) {
     uint32_t rt = instr & 31u;
     if (base == 0xd5380000u ||   /* mrs Xt, MIDR_EL1 */
         base == 0xd53b2520u ||   /* mrs Xt, GCSPR_EL0 */
-        base == 0xd53ba280u) {   /* mrs Xt, POR_EL0 */
+        base == 0xd53ba280u ||   /* mrs Xt, POR_EL0 */
+        base == 0xd53bd0a0u) {   /* mrs Xt, TPIDR2_EL0 (SME ZA state) */
         *out = 0xd2800000u | rt; /* mov Xt, #0: unknown CPU / no GCS */
         return 1;
     }
-    if (base == 0xd51ba280u) {   /* msr POR_EL0, Xt */
+    if (base == 0xd53b00e0u) {   /* mrs Xt, DCZID_EL0 */
+        /* mov Xt, #0x14: DZP=1 (DC ZVA prohibited), BS=4 (64B).
+         * Real register reads fine on iOS and advertises ZVA
+         * allowed, but dc zva itself SIGBUSes on the TXM RX
+         * region (v0.2.1 ld.so memset). Advertising prohibited
+         * makes glibc/musl memset take the store path instead;
+         * unconditional dc zva sites are still emulated below. */
+        *out = 0xd2800280u | rt;
+        return 1;
+    }
+    if (base == 0xd51ba280u ||   /* msr POR_EL0, Xt */
+        base == 0xd51bd0a0u) {   /* msr TPIDR2_EL0, Xt */
         *out = 0xd503201fu;      /* nop */
         return 1;
     }
     return 0;
+}
+
+int lp_is_ctr(uint32_t instr) {
+    return (instr & ~31u) == 0xd53b0020u; /* mrs Xt, CTR_EL0 */
+}
+
+/* 48-byte trampoline; literal value at +32 (8-aligned).
+ * ldr Xt,[pc,#32]; b ret  (clobbers only Xt) */
+int lp_build_const_trampoline(unsigned char *stub, uint64_t stub_rx,
+                              uint64_t ret_addr, uint64_t value,
+                              uint32_t instr) {
+    if (!lp_is_ctr(instr)) return 0;
+    uint32_t rt = instr & 31u;
+    uint32_t *sw = (uint32_t *)stub;
+    for (int i = 0; i < 12; i++) sw[i] = 0xd503201fu; /* nop */
+    sw[0] = 0x58000100u | rt;              /* ldr Xt, [pc, #32] */
+    sw[1] = lp_encode_b(stub_rx + 4, ret_addr);
+    if (!sw[1]) return 0;
+    memcpy(stub + 32, &value, 8);
+    return (int)LP_CONST_TRAMP_SZ;
+}
+
+int lp_cache_op(uint32_t instr) {
+    uint32_t base = instr & ~31u;
+    /* dc zva / dc gzva: data operation, emulate (see loader.h). */
+    if (base == 0xd50b7420u ||   /* dc zva, Xt */
+        base == 0xd50b7480u)     /* dc gzva, Xt (MTE tag zeroing) */
+        return 2;
+    /* Pure cache maintenance / tag ops: NOP. Encodings verified
+     * against clang/llvm-objdump (armv9-a+memtag). Audit of the
+     * shipped rootfs + guest found only dc zva/gzva/gva/cvau and
+     * ic ivau; the rest are architected siblings a future rootfs
+     * could emit. No AT/TLBI sites exist in the guest binaries
+     * (guest has no page tables to maintain). */
+    if (base == 0xd50b7b20u ||   /* dc cvau, Xt */
+        base == 0xd50b7a20u ||   /* dc cvac, Xt */
+        base == 0xd50b7c20u ||   /* dc cvap, Xt */
+        base == 0xd50b7d20u ||   /* dc cvadp, Xt */
+        base == 0xd50b7e20u ||   /* dc civac, Xt */
+        base == 0xd5087620u ||   /* dc ivac, Xt */
+        base == 0xd5087640u ||   /* dc isw, Xt */
+        base == 0xd5087a40u ||   /* dc csw, Xt */
+        base == 0xd5087e40u ||   /* dc cisw, Xt */
+        base == 0xd50b7460u ||   /* dc gva, Xt (tags only, no data) */
+        base == 0xd50b7520u ||   /* ic ivau, Xt */
+        base == 0xd5087500u ||   /* ic iallu */
+        base == 0xd5087100u)     /* ic ialluis */
+        return 1;
+    return 0;
+}
+
+/* 64-byte trampoline emulating dc zva/gzva: zero the 64-byte block
+ * containing Xt with ordinary stores. x16/x17 saved on the guest
+ * stack; every other register (including Xt) preserved. Stores
+ * into the RX region fault and are emulated through the RW alias
+ * by the SIGSEGV/SIGBUS handler, exactly like guest .data stores.
+ * Encodings verified against clang/llvm-objdump. */
+int lp_build_zva_trampoline(unsigned char *stub, uint64_t stub_rx,
+                            uint64_t ret_addr, uint32_t instr) {
+    if (lp_cache_op(instr) != 2) return 0;
+    uint32_t rt = instr & 31u;
+    uint32_t *sw = (uint32_t *)stub;
+    for (int i = 0; i < 16; i++) sw[i] = 0xd503201fu; /* nop */
+    sw[0] = 0xa9bf47f0u;                  /* stp x16,x17,[sp,#-16]! */
+    sw[1] = 0xaa0003f0u | (rt << 16);      /* mov x16, Xt (xzr if rt=31) */
+    sw[2] = 0x927ae610u;                  /* and x16,x16,#~63 */
+    sw[3] = 0xa9007e1fu;                  /* stp xzr,xzr,[x16] */
+    sw[4] = 0xa9017e1fu;                  /* stp xzr,xzr,[x16,#16] */
+    sw[5] = 0xa9027e1fu;                  /* stp xzr,xzr,[x16,#32] */
+    sw[6] = 0xa9037e1fu;                  /* stp xzr,xzr,[x16,#48] */
+    sw[7] = 0xa8c147f0u;                  /* ldp x16,x17,[sp],#16 */
+    sw[8] = lp_encode_b(stub_rx + 32, ret_addr);
+    if (!sw[8]) return 0;
+    return (int)LP_ZVA_TRAMP_SZ;
 }
 
 /* 48-byte trampoline; literal cell address at +32 (8-aligned).
@@ -2154,9 +2241,34 @@ static int lp_patch_range(uintptr_t rx_addr, unsigned char *rw_ptr,
         uint32_t instr = text[j / 4];
         uint64_t site = (uint64_t)rx_addr + j;
         uint32_t sysreg_repl;
+        int cache_op = lp_cache_op(instr);
         if (lp_patch_sysreg(instr, &sysreg_repl)) {
             text[j / 4] = sysreg_repl;
             g_patched_sysreg++;
+        } else if (lp_is_ctr(instr)) {
+            uint64_t stub_rx;
+            unsigned char *stub = lp_tramp_alloc(LP_CONST_TRAMP_SZ, &stub_rx);
+            if (!stub) return -1;
+            if (!lp_build_const_trampoline(stub, stub_rx, site + 4,
+                                           LP_CTR_EL0_VALUE, instr))
+                return -1;
+            uint32_t b = lp_encode_b(site, stub_rx);
+            if (!b) return -1;
+            text[j / 4] = b;
+            g_patched_sysreg++;
+        } else if (cache_op == 1) {
+            text[j / 4] = 0xd503201fu; /* nop: maintenance, see loader.h */
+            g_patched_cache++;
+        } else if (cache_op == 2) {
+            uint64_t stub_rx;
+            unsigned char *stub = lp_tramp_alloc(LP_ZVA_TRAMP_SZ, &stub_rx);
+            if (!stub) return -1;
+            if (!lp_build_zva_trampoline(stub, stub_rx, site + 4, instr))
+                return -1;
+            uint32_t b = lp_encode_b(site, stub_rx);
+            if (!b) return -1;
+            text[j / 4] = b;
+            g_patched_cache++;
         } else if (lp_is_tpidr(instr)) {
             uint64_t stub_rx;
             unsigned char *stub = lp_tramp_alloc(LP_TPIDR_TRAMP_SZ, &stub_rx);
@@ -2201,6 +2313,7 @@ static void lp_reset_run_state(void) {
     g_guest_tpidr = 0; g_tpidr_sites = 0; g_last_fault_tpidr_raw = 0;
     g_arena_off = 0; g_tramp_off = 0;
     g_patched_svc = 0; g_patched_tpidr = 0; g_patched_sysreg = 0;
+    g_patched_cache = 0;
     /* Unmap host anonymous mappings handed to the previous run so a
      * second command cannot observe stale guest memory or leak maps
      * until the tracking table fills. */
@@ -2377,8 +2490,21 @@ lp_result lp_run_guest(const char *elf_path) {
             if (lp_is_tpidr(text[j / 4])) tpidr_total++;
     }
     g_tpidr_sites = tpidr_total;
+    /* Extra trampolines after the tpidr area: dc zva emulation and
+     * CTR_EL0 constants (64-byte slots for both). */
+    int extra_total = 0;
+    for (int i = 0; i < e_phnum; i++) {
+        const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
+        if (rd32(ph) != 1 || !(rd32(ph + 4) & 1)) continue;
+        const uint32_t *text = (const uint32_t *)(elf + rd64(ph + 8));
+        uint64_t filesz = rd64(ph + 32);
+        for (uint64_t j = 0; j + 4 <= filesz; j += 4)
+            if (lp_cache_op(text[j / 4]) == 2 || lp_is_ctr(text[j / 4]))
+                extra_total++;
+    }
     size_t tramp_sz = ((size_t)svc_total * TRAMP_SZ +
                        (size_t)tpidr_total * LP_TPIDR_TRAMP_SZ +
+                       (size_t)extra_total * LP_ZVA_TRAMP_SZ +
                        PAGE_SZ - 1) & ~(size_t)(PAGE_SZ - 1);
     size_t region_sz = image_sz + tramp_sz + PAGE_SZ; /* + smoke page */
 
@@ -2436,7 +2562,7 @@ lp_result lp_run_guest(const char *elf_path) {
      *             .quad ret_addr; .quad shim_entry   (48 bytes w/ pad)
      * Absolute literals solve the +-128MB branch range to host code. */
     unsigned char *tramp = g_rw + image_sz;
-    int tramp_idx = 0, tpidr_idx = 0;
+    int tramp_idx = 0, tpidr_idx = 0, extra_idx = 0;
     bool patch_ok = true;
     for (int i = 0; i < e_phnum && patch_ok; i++) {
         const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
@@ -2444,6 +2570,41 @@ lp_result lp_run_guest(const char *elf_path) {
         uint64_t va = rd64(ph + 16), filesz = rd64(ph + 32);
         uint32_t *text = (uint32_t *)(uintptr_t)(va + rw_bias);
         for (uint64_t j = 0; j + 4 <= filesz; j += 4) {
+            uint32_t sysreg_repl;
+            int cache_op = lp_cache_op(text[j / 4]);
+            if (lp_patch_sysreg(text[j / 4], &sysreg_repl)) {
+                text[j / 4] = sysreg_repl;
+                g_patched_sysreg++;
+                continue;
+            }
+            if (cache_op == 1) {
+                text[j / 4] = 0xd503201fu; /* nop maintenance */
+                g_patched_cache++;
+                continue;
+            }
+            if (cache_op == 2 || lp_is_ctr(text[j / 4])) {
+                uint64_t site = va + bias + j;
+                size_t slot = (size_t)svc_total * TRAMP_SZ +
+                    (size_t)tpidr_total * LP_TPIDR_TRAMP_SZ +
+                    (size_t)extra_idx * LP_ZVA_TRAMP_SZ;
+                unsigned char *stub = tramp + slot;
+                uint64_t stub_rx = (uint64_t)(uintptr_t)(g_rx + image_sz) +
+                    (uint64_t)slot;
+                int built = cache_op == 2
+                    ? lp_build_zva_trampoline(stub, stub_rx, site + 4,
+                                              text[j / 4])
+                    : lp_build_const_trampoline(stub, stub_rx, site + 4,
+                                                LP_CTR_EL0_VALUE,
+                                                text[j / 4]);
+                if (!built) { patch_ok = false; break; }
+                uint32_t b = lp_encode_b(site, stub_rx);
+                if (!b) { patch_ok = false; break; }
+                text[j / 4] = b;
+                if (cache_op == 2) g_patched_cache++;
+                else g_patched_sysreg++;
+                extra_idx++;
+                continue;
+            }
             if (lp_is_tpidr(text[j / 4])) {
                 uint64_t site = va + bias + j;
                 unsigned char *stub = tramp + (size_t)svc_total * TRAMP_SZ +
@@ -2598,7 +2759,7 @@ done:
              "entry=0x%lx svc_sites=%d syscalls=%ld last_syscall=%s/%ld "
              "emulated_faults=%d fault_pc=0x%lx fault_lr=0x%lx "
              "fault_sp=0x%lx fault_addr=0x%lx fault_instr=0x%08x "
-             "tpidr_sites=%d guest_tpidr=0x%lx raw_tpidr=0x%lx",
+             "tpidr_sites=%d patched_cache=%d guest_tpidr=0x%lx raw_tpidr=0x%lx",
              (unsigned long)g_crumb_region, g_region_sz,
              (unsigned long)g_crumb_bias, (unsigned long)g_crumb_lo,
              (unsigned long)g_crumb_entry, r.svc_sites,
@@ -2609,7 +2770,7 @@ done:
              (unsigned long)g_last_fault_lr,
              (unsigned long)g_last_fault_sp,
              (unsigned long)g_last_fault_addr, g_last_fault_instr,
-             g_tpidr_sites, (unsigned long)g_guest_tpidr,
+             g_tpidr_sites, g_patched_cache, (unsigned long)g_guest_tpidr,
              (unsigned long)g_last_fault_tpidr_raw);
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
@@ -2936,6 +3097,7 @@ done:
     snprintf(r.breadcrumbs, sizeof r.breadcrumbs,
              "cmd=%s region=0x%lx size=%zu arena_used=%zu tramp_used=%zu "
              "entry_ldso=0x%lx patched_svc=%d patched_tpidr=%d patched_sysreg=%d "
+             "patched_cache=%d "
              "syscalls=%ld last_syscall=%s/%ld emulated_faults=%d "
              "fault_pc=0x%lx fault_lr=0x%lx fault_sp=0x%lx "
              "fault_addr=0x%lx fault_instr=0x%08x guest_tpidr=0x%lx "
@@ -2943,7 +3105,7 @@ done:
              guest_path, (unsigned long)g_crumb_region, g_region_sz,
              g_arena_off, g_tramp_off,
              (unsigned long)g_crumb_entry, g_patched_svc, g_patched_tpidr,
-             g_patched_sysreg,
+             g_patched_sysreg, g_patched_cache,
              (long)g_syscall_count,
              g_last_syscall_nr >= 0 ? sys_name(g_last_syscall_nr) : "none",
              (long)g_last_syscall_nr, (int)g_emulated_faults,

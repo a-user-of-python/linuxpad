@@ -49,7 +49,26 @@ command buffers, host replays them through MoltenVK/Metal
 - **Gate 1 PASSED on device (2026-12-15, v0.1.3)**: guest median
   0.127s vs native 0.245s (different compiler flags; the point is no
   emulation tax), checksums matched, clean exit.
-- **Gate 2 (v0.2.1, awaiting device verdict)** — v0.2 died in ld.so
+- **Gate 2 (v0.2.2, awaiting device verdict)** — v0.2.1 got ld.so
+  through 11 syscalls and ~1MB of arena (libraries loading), then
+  SIGBUSed at `dc zva, x3` in ld.so `memset` (VA 0x1eee4): the real
+  DCZID_EL0 advertises cache-line zeroing allowed, but executing
+  `dc zva` against the TXM RX region traps. Fix: `mrs DCZID_EL0`
+  patched to `mov Xt,#0x14` (DZP=1, ZVA prohibited) so glibc/musl
+  memset takes the store path; unconditional `dc zva`/`dc gzva`
+  sites (a data operation — never NOPed) branch to a trampoline
+  that zeroes the 64-byte block with ordinary stores, which
+  fault-emulate through the RW alias; pure maintenance ops
+  (`dc cvau/cvac/cvap/cvadp/civac/ivac/isw/csw/cisw/gva`,
+  `ic ivau/iallu/ialluis`, exact-encoding match only) are NOPed —
+  safe because the host invalidates icache after patching and the
+  alias is the same physical pages. `mrs CTR_EL0` is patched via
+  constant trampoline to 0x30040004 (64B I/D lines, IDC+DIC set);
+  `mrs/msr TPIDR2_EL0` to 0/nop. Audit of shipped rootfs+guest:
+  only dc zva/gzva/gva/cvau, ic ivau, CTR/DCZID/TPIDR2 present;
+  no ID_AA64* reads (glibc uses AT_HWCAP), no AT/TLBI sites.
+  Breadcrumbs gain `patched_cache=`.
+  v0.2 died in ld.so
   (`_dl_add_to_namespace_list`, NULL map, 1 brk syscall): the fault
   emulator stored the guest stack pointer for `str/stp xzr` (Rt=31 is
   xzr, not sp; only Rn=31 is sp), corrupting rtld/malloc globals it
@@ -122,7 +141,7 @@ unknown syscalls return `-ENOSYS` and are logged, never faked;
 
 GitHub Actions (`macos-26`, standard free runner) builds an unsigned IPA:
 host tests → guest/rootfs ELF verification → arm64 app build → ad-hoc
-sign with entitlements → `LinuxPad v0.2.1.ipa` artifact. Sideload it, tap
+sign with entitlements → `LinuxPad v0.2.2.ipa` artifact. Sideload it, tap
 **Request JIT from StikDebug** (approve there) or launch it from
 StikDebug's JIT tab with universal.js, confirm CS_DEBUGGED in the
 diagnostics, then tap **Run all Gate 2 commands** (or **Run Gate 1
