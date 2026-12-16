@@ -149,6 +149,8 @@ static enum lp_method g_method;
  * TXM grants no execute at all, and cached that dead region for the
  * whole launch (smoke SIGBUS at first instruction). */
 static char g_acquire_log[1536] = "no acquisition attempted yet";
+static int g_acquire_count; /* actual acquisition attempts this launch */
+static pthread_mutex_t g_acquire_mutex = PTHREAD_MUTEX_INITIALIZER;
 static double g_acquire_t0; /* monotonic seconds at acquisition start */
 static double lp_mono_now(void) {
     struct timespec ts;
@@ -308,6 +310,7 @@ void lp_jit_diagnostics(char *buf, size_t len) {
         "entitlement allow-jit (macOS only): %s\n"
         "entitlement dynamic-codesigning: %s\n"
         "executable region: %s (%zu bytes)\n"
+        "region ready: %s  acquisition count: %d\n"
         "region acquisition:\n%s\n",
         (int)getpid(), cs,
         (cs & LP_CS_DEBUGGED) ? "YES (was attached at some point; sticky)" : "no",
@@ -320,7 +323,9 @@ void lp_jit_diagnostics(char *buf, size_t len) {
         gta < 0 ? "unknown" : gta ? "yes" : "NO",
         aj < 0 ? "unknown" : aj ? "yes" : "no",
         dc < 0 ? "unknown" : dc ? "yes" : "no",
-        lp_method_name(g_method), g_region_sz, g_acquire_log);
+        lp_method_name(g_method), g_region_sz,
+        (g_rx && g_region_sz >= LP_REGION_NEED) ? "yes" : "no",
+        g_acquire_count, g_acquire_log);
 }
 
 
@@ -2342,8 +2347,9 @@ static int lp_probe_executable(unsigned char *rx, unsigned char *rw,
  * pre-TXM mprotect fallback is only kept if that probe passes; on
  * TXM it faults, and the error names the TXM failure instead of
  * caching a dead region for the whole launch (v0.2.2). */
-static int lp_acquire_region(size_t need, char *err, size_t errlen) {
+static int lp_acquire_region_locked(size_t need, char *err, size_t errlen) {
     if (g_rx && g_region_sz >= need) return 0; /* cached, probe-verified */
+    g_acquire_count++;
     g_acquire_log[0] = 0;
     g_acquire_t0 = lp_mono_now();
     lp_acquire_logf("acquisition start: need %zu bytes", need);
@@ -2568,11 +2574,36 @@ static int lp_acquire_region(size_t need, char *err, size_t errlen) {
     return -1;
 }
 
+static int lp_acquire_region(size_t need, char *err, size_t errlen);
 int lp_prepare_region(char *err, size_t errlen) {
     return lp_acquire_region(LP_REGION_NEED, err, errlen);
 }
 int lp_region_ready(void) {
     return g_rx && g_region_sz >= LP_REGION_NEED;
+}
+/* Serialize acquisition: v0.2.6 auto-prepare ran on a background queue
+ * while Run buttons stayed enabled, so a tap during prepare ran a
+ * SECOND concurrent lp_acquire_region -- two threads issuing TXM brk
+ * and racing g_rx/g_method/detach. That is a freeze/crash path. */
+static int lp_acquire_region(size_t need, char *err, size_t errlen) {
+    pthread_mutex_lock(&g_acquire_mutex);
+    int rc = lp_acquire_region_locked(need, err, errlen);
+    pthread_mutex_unlock(&g_acquire_mutex);
+    return rc;
+}
+/* Commands NEVER acquire (never brk) at tap time. Region is prepared
+ * once, immediately on debugger attach (lp_prepare_region); after
+ * detach universal.js is gone and a tap-time brk stops the process.
+ * Not ready => plain error, no brk issued. */
+static int lp_require_region(size_t need, char *err, size_t errlen) {
+    if (g_rx && g_region_sz >= need) return 0;
+    snprintf(err, errlen,
+             "Executable region is not ready (region ready: no, "
+             "acquisition count: %d), so no StikDebug request was sent "
+             "from this tap. Tap \"Request JIT from StikDebug\", approve "
+             "with universal.js, wait for \"Executable region ready\", "
+             "then run again.", g_acquire_count);
+    return -1;
 }
 
 /* ---------- arena / trampoline allocation + patching (Gate 2) ---------- */
@@ -2925,7 +2956,7 @@ lp_result lp_run_guest(const char *elf_path) {
                        PAGE_SZ - 1) & ~(size_t)(PAGE_SZ - 1);
     size_t region_sz = image_sz + tramp_sz + PAGE_SZ; /* + smoke page */
 
-    if (lp_acquire_region(region_sz, r.error, sizeof r.error) != 0) {
+    if (lp_require_region(region_sz, r.error, sizeof r.error) != 0) {
         free(elf);
         goto done;
     }
@@ -3377,7 +3408,7 @@ lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
     }
     have_interp = 1;
 
-    if (lp_acquire_region(LP_REGION_NEED, r.error, sizeof r.error) != 0) {
+    if (lp_require_region(LP_REGION_NEED, r.error, sizeof r.error) != 0) {
         free(main_img.elf); free(interp_img.elf);
         goto done;
     }

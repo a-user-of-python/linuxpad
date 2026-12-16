@@ -519,6 +519,10 @@ int main(int argc, char **argv) {
                   "diagnostics include live P_TRACED attachment");
             CHECK(lp_jit_traced() >= -1 && lp_jit_traced() <= 1,
                   "lp_jit_traced returns -1/0/1");
+            CHECK(strstr(diag, "region ready:") != NULL,
+                  "diagnostics include region ready yes/no");
+            CHECK(strstr(diag, "acquisition count:") != NULL,
+                  "diagnostics include acquisition count");
         }
         char cwd[64];
         long cw = lp_shim((long)(uintptr_t)cwd, sizeof cwd, 0, 0, 0, 0, 17);

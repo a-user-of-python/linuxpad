@@ -94,7 +94,8 @@ struct ContentView: View {
     @State private var tapLog: String = ""
     @State private var prepareStatus: String = ""
     @State private var preparing = false
-    @State private var lastTraced: Int32 = 0
+    @State private var tracedNow: Int32 = 0
+    @State private var prepareFailedThisAttach = false
     @Environment(\.scenePhase) private var scenePhase
     // 1s UI heartbeat while a run is active: if the seconds keep
     // ticking the app is alive (guest/acquisition working); if they
@@ -141,16 +142,21 @@ struct ContentView: View {
                     runTest()
                 }
                 .font(.title3).bold()
-                .disabled(running || gate2Running)
+                .disabled(running || gate2Running || preparing)
 
                 Button("Request JIT from StikDebug") { requestJIT() }
                     .font(.title3)
-                    .disabled(running || gate2Running)
+                    .disabled(running || gate2Running || preparing)
                 if !jitNote.isEmpty {
                     Text(jitNote).font(.body)
                 }
                 if !prepareStatus.isEmpty {
                     Text(prepareStatus).font(.body).bold()
+                }
+                if tracedNow == 1 && lp_region_ready() == 0 && !preparing {
+                    Button("Prepare executable region now") { startPrepare() }
+                        .font(.title3)
+                        .disabled(running || gate2Running)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -169,7 +175,7 @@ struct ContentView: View {
                         runGate2(gate2Commands)
                     }
                     .font(.title3).bold()
-                    .disabled(gate2Running || running)
+                    .disabled(gate2Running || running || preparing)
                     if gate2Running {
                         Text("Running \(gate2RunningLabel)… (\(lp_watchdog_seconds())s watchdog per command; a hung command reports a timeout instead of freezing)")
                             .font(.body)
@@ -184,7 +190,7 @@ struct ContentView: View {
                     ForEach(gate2Commands) { cmd in
                         Button(cmd.label) { runGate2([cmd]) }
                             .font(.body.monospaced())
-                            .disabled(gate2Running || running)
+                            .disabled(gate2Running || running || preparing)
                     }
                     ForEach(gate2Results) { res in
                         VStack(alignment: .leading, spacing: 6) {
@@ -256,12 +262,17 @@ struct ContentView: View {
             // tap froze on device even with the debugger attached:
             // by tap time the script may no longer be servicing
             // breakpoints, and the brk stops the whole process.
+            // Level-triggered, not edge: v0.2.6 consumed the attach
+            // transition if a run was active that second, so
+            // auto-prepare never fired and the tap-time brk froze.
             let traced = lp_jit_traced()
-            if traced == 1 && lastTraced != 1 && lp_region_ready() == 0
+            tracedNow = traced
+            if traced == 0 { prepareFailedThisAttach = false }
+            if traced == 1 && lp_region_ready() == 0
+                && !prepareFailedThisAttach
                 && !preparing && !running && !gate2Running {
                 startPrepare()
             }
-            lastTraced = traced
         }
     }
 
@@ -314,6 +325,7 @@ struct ContentView: View {
                 let err = String(cString: errBuf)
                 DispatchQueue.main.async {
                     preparing = false
+                    if rc != 0 { prepareFailedThisAttach = true }
                     prepareStatus = rc == 0
                         ? "Executable region ready. Tap a Gate 2 command."
                         : "Region prepare failed: \(err)"
@@ -330,6 +342,13 @@ struct ContentView: View {
     }
 
     func runTest() {
+        if lp_region_ready() == 0 {
+            outcome = RunOutcome(error: preparing
+                ? "Executable region is still preparing — wait for \"Executable region ready\", then run again. No request was sent from this tap."
+                : "Executable region is not ready, so no StikDebug request was sent from this tap. Tap \"Request JIT from StikDebug\", approve with universal.js, wait for \"Executable region ready\", then run again.")
+            refreshDiagnostics()
+            return
+        }
         tapLog = "tap Gate 1 at \(Date()) mainThread=\(Thread.isMainThread) P_TRACED=\(lp_jit_traced())"
         refreshDiagnostics()
         running = true
@@ -389,6 +408,15 @@ struct ContentView: View {
     }
 
     func runGate2(_ commands: [Gate2Command]) {
+        if lp_region_ready() == 0 {
+            gate2Results = [Gate2Result(
+                label: commands.first?.label ?? "Gate 2",
+                error: preparing
+                    ? "Executable region is still preparing — wait for \"Executable region ready\", then run again. No request was sent from this tap."
+                    : "Executable region is not ready, so no StikDebug request was sent from this tap. Tap \"Request JIT from StikDebug\", approve with universal.js, wait for \"Executable region ready\", then run again.")]
+            refreshDiagnostics()
+            return
+        }
         tapLog = "tap Gate 2 \(commands.first?.label ?? "") at \(Date()) mainThread=\(Thread.isMainThread) P_TRACED=\(lp_jit_traced())"
         refreshDiagnostics()
         gate2Running = true
