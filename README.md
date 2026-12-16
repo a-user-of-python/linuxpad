@@ -49,7 +49,7 @@ command buffers, host replays them through MoltenVK/Metal
 - **Gate 1 PASSED on device (2026-12-15, v0.1.3)**: guest median
   0.127s vs native 0.245s (different compiler flags; the point is no
   emulation tax), checksums matched, clean exit.
-- **Gate 2 (v0.2.2, awaiting device verdict)** — v0.2.1 got ld.so
+- **Gate 2 (v0.2.3, awaiting device verdict)** — v0.2.1 got ld.so
   through 11 syscalls and ~1MB of arena (libraries loading), then
   SIGBUSed at `dc zva, x3` in ld.so `memset` (VA 0x1eee4): the real
   DCZID_EL0 advertises cache-line zeroing allowed, but executing
@@ -68,6 +68,18 @@ command buffers, host replays them through MoltenVK/Metal
   only dc zva/gzva/gva/cvau, ic ivau, CTR/DCZID/TPIDR2 present;
   no ID_AA64* reads (glibc uses AT_HWCAP), no AT/TLBI sites.
   Breadcrumbs gain `patched_cache=`.
+  v0.2.2 on device then regressed differently: the StikDebug TXM
+  prepare did not happen that launch (script not attached / wrong
+  script / one-shot consumed — exact sequence unknown) and the
+  loader silently fell back to the pre-TXM mprotect path, caching a
+  region TXM never made executable; smoke SIGBUSed at its first
+  instruction. v0.2.3: every acquisition attempt is logged in
+  diagnostics, the TXM prepare is retried 3x (script-injection
+  race), no region is cached until a probe `ret` proves it
+  executes, and the mprotect fallback is discarded with a plain
+  error naming the TXM failure if its probe faults — re-requesting
+  JIT can then still fix the launch instead of being poisoned by a
+  cached dead region.
   v0.2 died in ld.so
   (`_dl_add_to_namespace_list`, NULL map, 1 brk syscall): the fault
   emulator stored the guest stack pointer for `str/stp xzr` (Rt=31 is
@@ -141,7 +153,7 @@ unknown syscalls return `-ENOSYS` and are logged, never faked;
 
 GitHub Actions (`macos-26`, standard free runner) builds an unsigned IPA:
 host tests → guest/rootfs ELF verification → arm64 app build → ad-hoc
-sign with entitlements → `LinuxPad v0.2.2.ipa` artifact. Sideload it, tap
+sign with entitlements → `LinuxPad v0.2.3.ipa` artifact. Sideload it, tap
 **Request JIT from StikDebug** (approve there) or launch it from
 StikDebug's JIT tab with universal.js, confirm CS_DEBUGGED in the
 diagnostics, then tap **Run all Gate 2 commands** (or **Run Gate 1

@@ -115,6 +115,20 @@ enum lp_method { LP_M_NONE = 0, LP_M_MAP_JIT, LP_M_TXM_ALIAS, LP_M_MPROTECT };
 static unsigned char *g_rx, *g_rw;
 static size_t g_region_sz;
 static enum lp_method g_method;
+/* Region-acquisition attempt log (v0.2.3): every method tried and why
+ * it failed, shown in diagnostics. v0.2.2 silently fell back from a
+ * failed StikDebug TXM prepare to the pre-TXM mprotect path, which on
+ * TXM grants no execute at all, and cached that dead region for the
+ * whole launch (smoke SIGBUS at first instruction). */
+static char g_acquire_log[1024] = "no acquisition attempted yet";
+static void lp_acquire_logf(const char *fmt, ...) {
+    size_t used = strlen(g_acquire_log);
+    if (used && used < sizeof g_acquire_log - 1)
+        g_acquire_log[used++] = '\n';
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(g_acquire_log + used, sizeof g_acquire_log - used, fmt, ap);
+    va_end(ap);
+}
 
 /* Guest fd table. 0/1/2 are captured stdio; >=3 are VFS objects. */
 enum lp_fd_kind { LP_FD_FREE = 0, LP_FD_STDIO, LP_FD_FILE, LP_FD_DIR,
@@ -235,7 +249,8 @@ void lp_jit_diagnostics(char *buf, size_t len) {
         "entitlement get-task-allow: %s\n"
         "entitlement allow-jit (macOS only): %s\n"
         "entitlement dynamic-codesigning: %s\n"
-        "executable region: %s (%zu bytes)\n",
+        "executable region: %s (%zu bytes)\n"
+        "region acquisition:\n%s\n",
         (int)getpid(), cs,
         (cs & LP_CS_DEBUGGED) ? "YES (debugger attached)" : "no",
         (cs & LP_CS_GET_TASK_ALLOW) ? "yes" : "no",
@@ -245,7 +260,7 @@ void lp_jit_diagnostics(char *buf, size_t len) {
         gta < 0 ? "unknown" : gta ? "yes" : "NO",
         aj < 0 ? "unknown" : aj ? "yes" : "no",
         dc < 0 ? "unknown" : dc ? "yes" : "no",
-        lp_method_name(g_method), g_region_sz);
+        lp_method_name(g_method), g_region_sz, g_acquire_log);
 }
 
 
@@ -2052,58 +2067,136 @@ extern void *lp_jit26_prepare(void *address, size_t length);
 extern void lp_jit26_detach(void);
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
 static sigjmp_buf g_trap_jmp;
 static volatile sig_atomic_t g_expecting_trap;
+static volatile sig_atomic_t g_trap_fired;
+static volatile sig_atomic_t g_trap_sig;
 static void trap_guard_handler(int sig) {
     if (g_expecting_trap) {
         g_expecting_trap = 0;
+        g_trap_fired = 1;
+        g_trap_sig = sig;
         siglongjmp(g_trap_jmp, 1);
     }
     signal(sig, SIG_DFL);
     raise(sig);
 }
 
+#endif
+
+/* Prove a candidate region actually executes before caching it:
+ * write a bare `ret` at offset 0 through the writable side, then
+ * call it under a signal guard. On TXM the pre-TXM mprotect path
+ * maps fine but the RX flip silently grants no execute (v0.2.2
+ * smoke SIGBUS) -- probing turns that silent poison into a plain
+ * acquisition failure while re-requesting JIT can still fix it.
+ * Returns 1 if the ret executed, 0 if it faulted (signal in
+ * *sig_out). Caller sets up writability per method beforehand;
+ * for LP_M_MPROTECT the region must already be flipped RX. */
+static int lp_probe_executable(unsigned char *rx, unsigned char *rw,
+                               enum lp_method method, int *sig_out) {
+    *sig_out = 0;
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
+    uint32_t ret_insn = 0xd65f03c0u; /* ret */
+    /* MPROTECT caller writes the ret while RW, before flipping RX;
+     * rewriting here would fault on the RX page. */
+    if (method != LP_M_MPROTECT) {
+        if (method == LP_M_MAP_JIT) lp_jit_write_protect(0);
+        memcpy(rw, &ret_insn, 4);
+        if (method == LP_M_MAP_JIT) lp_jit_write_protect(1);
+    }
+    sys_icache_invalidate(rx, 4);
+    static const int sigs[4] = { SIGBUS, SIGSEGV, SIGILL, SIGTRAP };
+    struct sigaction sa, olds[4];
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = trap_guard_handler;
+    sigemptyset(&sa.sa_mask);
+    for (int i = 0; i < 4; i++) sigaction(sigs[i], &sa, &olds[i]);
+    g_trap_fired = 0; g_trap_sig = 0;
+    g_expecting_trap = 1;
+    if (sigsetjmp(g_trap_jmp, 1) == 0)
+        ((void (*)(void))(void *)rx)();
+    g_expecting_trap = 0;
+    for (int i = 0; i < 4; i++) sigaction(sigs[i], &olds[i], NULL);
+    if (g_trap_fired) { *sig_out = (int)g_trap_sig; return 0; }
+    return 1;
+#else
+    (void)rx; (void)rw; (void)method;
+    return 1;
+#endif
+}
+
 /* Obtain (or reuse) an executable region of at least `need` bytes.
  * Sets g_rx (execute/read address), g_rw (writable alias), g_method.
- * Returns 0 on success; on failure returns -1 and fills err. */
+ * Returns 0 on success; on failure returns -1 and fills err.
+ * v0.2.3: every attempt is logged (diagnostics), the TXM prepare is
+ * retried (script injection can race the first run tap), and no
+ * region is cached until a probe `ret` proves it executes. The
+ * pre-TXM mprotect fallback is only kept if that probe passes; on
+ * TXM it faults, and the error names the TXM failure instead of
+ * caching a dead region for the whole launch (v0.2.2). */
 static int lp_acquire_region(size_t need, char *err, size_t errlen) {
-    if (g_rx && g_region_sz >= need) return 0; /* cached, one-shot */
+    if (g_rx && g_region_sz >= need) return 0; /* cached, probe-verified */
+    g_acquire_log[0] = 0;
+    if (g_rx)
+        lp_acquire_logf("cached region %zu bytes too small for %zu; "
+                        "preparing a fresh bigger one (needs debugger "
+                        "attached again)", g_region_sz, need);
     /* Cached region too small (e.g. Gate 1 ran first, Gate 2 needs
      * 14MB): fall through and prepare a fresh, bigger region. The old
      * region is leaked (never unmapped; TXM regions cannot be safely
-     * recycled) and globals are only replaced on success. This needs
-     * the debugger attached again, which the checks below enforce. */
+     * recycled) and globals are only replaced on success. */
     size_t size = (need + 16383) & ~(size_t)16383;
+    char txm_fail[256] = "not attempted";
+    int mapjit_errno = 0;
 
     /* 1. MAP_JIT (macOS / dynamic-codesigning). EPERM on TXM iOS. */
 #ifdef __APPLE__
     {
+        errno = 0;
         void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
         if (p != MAP_FAILED) {
-            g_rx = g_rw = (unsigned char *)p;
-            g_region_sz = size;
-            g_method = LP_M_MAP_JIT;
-            return 0;
+            int psig = 0;
+            if (lp_probe_executable(p, p, LP_M_MAP_JIT, &psig)) {
+                lp_acquire_logf("MAP_JIT: ok, probe executed");
+                g_rx = g_rw = (unsigned char *)p;
+                g_region_sz = size;
+                g_method = LP_M_MAP_JIT;
+                return 0;
+            }
+            lp_acquire_logf("MAP_JIT: mapped but probe faulted "
+                            "(signal %d); discarding", psig);
+            munmap(p, size);
+        } else {
+            mapjit_errno = errno;
+            lp_acquire_logf("MAP_JIT: refused (%s)", strerror(mapjit_errno));
         }
     }
 #endif
 
     uint32_t cs = lp_cs_status();
     if (!(cs & LP_CS_DEBUGGED)) {
+        lp_acquire_logf("CS_DEBUGGED clear (csops=0x%08x); TXM protocol "
+                        "not attempted", cs);
         snprintf(err, errlen,
                  "JIT executable mapping refused (MAP_JIT: %s) and no debugger "
                  "is attached (csops=0x%08x, CS_DEBUGGED clear). Tap "
                  "\"Request JIT from StikDebug\", approve the request, then "
                  "run again — or launch LinuxPad from StikDebug's JIT tab "
                  "with the universal.js script.",
-                 strerror(errno), cs);
+                 strerror(mapjit_errno), cs);
         return -1;
     }
+    lp_acquire_logf("CS_DEBUGGED: yes (csops=0x%08x)", cs);
 
     /* 2. StikDebug TXM protocol: ask the attached debugger's universal
      * script to prepare an RX region (brk #0xf00d, x16=1, NULL address
-     * selects fresh allocation), then alias it writable with vm_remap. */
+     * selects fresh allocation), then alias it writable with vm_remap.
+     * Retried: the script may still be injecting when the user taps
+     * run, in which case the brk traps unserviced (SIGTRAP) or the
+     * script returns NULL. Both are logged distinctly. */
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
     {
         struct sigaction sa, old_trap;
@@ -2112,11 +2205,34 @@ static int lp_acquire_region(size_t need, char *err, size_t errlen) {
         sigemptyset(&sa.sa_mask);
         sigaction(SIGTRAP, &sa, &old_trap);
         void *rx = NULL;
-        g_expecting_trap = 1;
-        if (sigsetjmp(g_trap_jmp, 1) == 0) {
-            rx = lp_jit26_prepare(NULL, size);
+        for (int attempt = 1; attempt <= 3 && !rx; attempt++) {
+            if (attempt > 1) {
+                struct timespec ts = { 0, 250 * 1000 * 1000 };
+                nanosleep(&ts, NULL);
+            }
+            g_trap_fired = 0; g_trap_sig = 0;
+            g_expecting_trap = 1;
+            if (sigsetjmp(g_trap_jmp, 1) == 0)
+                rx = lp_jit26_prepare(NULL, size);
+            g_expecting_trap = 0;
+            if (rx) {
+                lp_acquire_logf("TXM prepare attempt %d: region %p",
+                                attempt, rx);
+            } else if (g_trap_fired) {
+                snprintf(txm_fail, sizeof txm_fail,
+                         "brk #0xf00d unserviced (signal %d) — universal.js "
+                         "script not attached or wrong script selected",
+                         (int)g_trap_sig);
+                lp_acquire_logf("TXM prepare attempt %d: %s",
+                                attempt, txm_fail);
+            } else {
+                snprintf(txm_fail, sizeof txm_fail,
+                         "script returned NULL region — one-shot allocation "
+                         "may already be consumed this attach");
+                lp_acquire_logf("TXM prepare attempt %d: %s",
+                                attempt, txm_fail);
+            }
         }
-        g_expecting_trap = 0;
         if (rx) {
             vm_address_t rw = 0;
             vm_prot_t cur = 0, max = 0;
@@ -2128,45 +2244,96 @@ static int lp_acquire_region(size_t need, char *err, size_t errlen) {
                 kr = vm_protect(mach_task_self(), rw, size, FALSE,
                                 VM_PROT_READ | VM_PROT_WRITE);
             }
-            if (kr == KERN_SUCCESS) {
-                g_rx = (unsigned char *)rx;
-                g_rw = (unsigned char *)(uintptr_t)rw;
-                g_region_sz = size;
-                g_method = LP_M_TXM_ALIAS;
-                /* Detach: region stays executable, guest runs debugger-free. */
-                g_expecting_trap = 1;
-                if (sigsetjmp(g_trap_jmp, 1) == 0) lp_jit26_detach();
-                g_expecting_trap = 0;
+            if (kr != KERN_SUCCESS) {
+                lp_acquire_logf("TXM alias vm_remap/vm_protect failed "
+                                "(kr=%d)", (int)kr);
+                snprintf(err, errlen,
+                         "StikDebug prepared an RX region at %p but vm_remap/"
+                         "vm_protect for the writable alias failed (kr=%d). "
+                         "Force-quit LinuxPad, relaunch, and request JIT "
+                         "again.", rx, (int)kr);
                 sigaction(SIGTRAP, &old_trap, NULL);
-                return 0;
+                return -1;
             }
-            snprintf(err, errlen,
-                     "StikDebug prepared an RX region at %p but vm_remap/"
-                     "vm_protect for the writable alias failed (kr=%d)",
-                     rx, (int)kr);
+            int psig = 0;
+            if (!lp_probe_executable(rx, (void *)(uintptr_t)rw,
+                                     LP_M_TXM_ALIAS, &psig)) {
+                lp_acquire_logf("TXM region probe faulted (signal %d); "
+                                "not caching", psig);
+                snprintf(err, errlen,
+                         "StikDebug prepared a region at %p but executing "
+                         "from it faulted (signal %d). Force-quit LinuxPad, "
+                         "relaunch, request JIT with universal.js, and run "
+                         "again.", rx, psig);
+                sigaction(SIGTRAP, &old_trap, NULL);
+                return -1;
+            }
+            lp_acquire_logf("TXM probe executed; region cached");
+            g_rx = (unsigned char *)rx;
+            g_rw = (unsigned char *)(uintptr_t)rw;
+            g_region_sz = size;
+            g_method = LP_M_TXM_ALIAS;
+            /* Detach: region stays executable, guest runs debugger-free. */
+            g_trap_fired = 0;
+            g_expecting_trap = 1;
+            if (sigsetjmp(g_trap_jmp, 1) == 0) lp_jit26_detach();
+            g_expecting_trap = 0;
             sigaction(SIGTRAP, &old_trap, NULL);
-            return -1;
+            return 0;
         }
         sigaction(SIGTRAP, &old_trap, NULL);
-        /* Fall through to mprotect path (pre-TXM debugged). */
+        /* TXM failed: fall through to the pre-TXM path ONLY as a
+         * probe-verified fallback (genuine pre-TXM devices). */
     }
 #endif
 
-    /* 3. Pre-TXM debugged: mmap RW now, mprotect RX after writing. */
+    /* 3. Pre-TXM debugged: mmap RW, write probe, mprotect RX, prove
+     * execute. On TXM the flip silently grants no execute and the
+     * probe faults — then this is a plain error naming the TXM
+     * failure, never a cached dead region. */
     {
         void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p != MAP_FAILED) {
-            g_rx = g_rw = (unsigned char *)p;
-            g_region_sz = size;
-            g_method = LP_M_MPROTECT;
-            return 0;
+            uint32_t ret_insn = 0xd65f03c0u;
+            memcpy(p, &ret_insn, 4);
+            int mp = mprotect(p, size, PROT_READ | PROT_EXEC);
+            int psig = 0;
+            int ok = (mp == 0) &&
+                     lp_probe_executable(p, p, LP_M_MPROTECT, &psig);
+            if (ok) {
+                lp_acquire_logf("pre-TXM mprotect fallback: probe "
+                                "executed (genuine pre-TXM device)");
+                g_rx = g_rw = (unsigned char *)p;
+                g_region_sz = size;
+                g_method = LP_M_MPROTECT;
+                return 0;
+            }
+            lp_acquire_logf("pre-TXM mprotect fallback: %s; discarding "
+                            "(TXM device needs the StikDebug path)",
+                            mp != 0 ? "mprotect failed" :
+                            "probe faulted, no execute granted");
+            munmap(p, size);
+            snprintf(err, errlen,
+                     "StikDebug TXM protocol failed: %s. The pre-TXM "
+                     "mprotect fallback does not grant execute on this "
+                     "device, so no region was cached. Tap \"Request JIT "
+                     "from StikDebug\", make sure universal.js is the "
+                     "selected script, approve, check diagnostics say "
+                     "\"StikDebug TXM prepared region\", then run again. "
+                     "If it still fails, force-quit LinuxPad, relaunch, "
+                     "and request JIT fresh (allocation is one-shot per "
+                     "attach).", txm_fail);
+            return -1;
         }
+        lp_acquire_logf("pre-TXM mprotect fallback: mmap failed (%s)",
+                        strerror(errno));
     }
     snprintf(err, errlen,
              "could not obtain executable memory by any method "
-             "(csops=0x%08x). If StikDebug launched the app, make sure the "
-             "universal.js script is selected for LinuxPad.", cs);
+             "(csops=0x%08x). TXM protocol: %s. If StikDebug launched "
+             "the app, make sure the universal.js script is selected "
+             "for LinuxPad.", cs, txm_fail);
     return -1;
 }
 
@@ -2528,8 +2695,10 @@ lp_result lp_run_guest(const char *elf_path) {
     if (!lp_run_smoke(image_sz + tramp_sz)) {
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
         snprintf(r.error, sizeof r.error,
-                 "smoke guest failed, musl guest not attempted: %s",
-                 g_smoke_result);
+                 "smoke guest failed via %s, musl guest not attempted: %s. "
+                 "If the method is not \"StikDebug TXM prepared region\", "
+                 "re-request JIT with universal.js and run again.",
+                 lp_method_name(g_method), g_smoke_result);
         free(elf);
         goto done;
 #endif
@@ -2947,8 +3116,10 @@ lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
     if (!lp_run_smoke(LP_ARENA_SZ + LP_TRAMP_AREA)) {
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
         snprintf(r.error, sizeof r.error,
-                 "smoke guest failed, command not attempted: %s",
-                 g_smoke_result);
+                 "smoke guest failed via %s, command not attempted: %s. "
+                 "If the method is not \"StikDebug TXM prepared region\", "
+                 "re-request JIT with universal.js and run again.",
+                 lp_method_name(g_method), g_smoke_result);
         free(main_img.elf); free(interp_img.elf);
         goto done;
 #endif

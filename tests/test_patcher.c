@@ -507,6 +507,14 @@ int main(int argc, char **argv) {
             CHECK(lit == 0x30040004u, "CTR literal IDC/DIC + 64B lines");
         }
         CHECK(lp_shim(0, 0, 0, 0, 0, 0, 174) == 1000, "shim getuid 1000");
+        {
+            char diag[4096];
+            lp_jit_diagnostics(diag, sizeof diag);
+            CHECK(strstr(diag, "region acquisition:") != NULL,
+                  "diagnostics include region acquisition log");
+            CHECK(strstr(diag, "executable region:") != NULL,
+                  "diagnostics include executable region method");
+        }
         char cwd[64];
         long cw = lp_shim((long)(uintptr_t)cwd, sizeof cwd, 0, 0, 0, 0, 17);
         CHECK(cw == 2 && strcmp(cwd, "/") == 0, "shim getcwd /");

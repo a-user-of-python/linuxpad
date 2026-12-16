@@ -90,7 +90,7 @@ struct ContentView: View {
     @State private var gate2Running = false
 
     func refreshDiagnostics() {
-        var buf = [CChar](repeating: 0, count: 1024)
+        var buf = [CChar](repeating: 0, count: 4096)
         lp_jit_diagnostics(&buf, buf.count)
         diagnostics = String(cString: buf)
     }

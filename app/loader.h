@@ -21,7 +21,12 @@
  *     guest through the alias, executes through the RX address, then
  *     detaches. The region is cached and reused across runs (allocation
  *     is effectively one-shot per debugger attach).
- *  3. mmap RW + mprotect RX (pre-TXM debugged processes).
+ *  3. mmap RW + mprotect RX (pre-TXM debugged processes) — only kept
+ *     if a probe `ret` proves the region executes (v0.2.3); on TXM
+ *     the flip silently grants no execute, so the probe faults and
+ *     acquisition fails plainly naming the TXM-protocol failure
+ *     instead of caching a dead region. Every attempt is logged in
+ *     the diagnostics; the TXM prepare is retried 3x.
  * Guest loads/stores that fault on the RX region (its .data/.bss live
  * there) are emulated through the writable alias by the SIGSEGV handler.
  */
@@ -32,7 +37,7 @@ typedef struct {
     int svc_sites;          /* svc sites found + patched */
     int emulated_faults;    /* guest load/store faults emulated via alias */
     double seconds;         /* wall time of guest run */
-    char error[384];        /* plain-language failure, empty on success */
+    char error[768];        /* plain-language failure, empty on success */
     char method[96];        /* how executable memory was obtained */
     char smoke[256];        /* hand-written asm smoke guest result */
     char breadcrumbs[1024]; /* region/entry/last-syscall/fault state */
