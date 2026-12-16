@@ -91,6 +91,11 @@ struct ContentView: View {
     @State private var gate2RunningLabel: String = ""
     @State private var runStartedAt: Date? = nil
     @State private var heartbeat = Date()
+    @State private var tapLog: String = ""
+    @State private var prepareStatus: String = ""
+    @State private var preparing = false
+    @State private var lastTraced: Int32 = 0
+    @Environment(\.scenePhase) private var scenePhase
     // 1s UI heartbeat while a run is active: if the seconds keep
     // ticking the app is alive (guest/acquisition working); if they
     // stop, the whole process is stopped (debugger holding it at
@@ -144,6 +149,9 @@ struct ContentView: View {
                 if !jitNote.isEmpty {
                     Text(jitNote).font(.body)
                 }
+                if !prepareStatus.isEmpty {
+                    Text(prepareStatus).font(.body).bold()
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -167,8 +175,11 @@ struct ContentView: View {
                             .font(.body)
                         Text(heartbeatText())
                             .font(.body.monospaced())
-                        Text("First step requests the executable region from StikDebug. If this screen freezes with the heartbeat stopped, universal.js is not servicing the request: force-quit LinuxPad, relaunch, re-request JIT, then run again.")
+                        Text("First step requests the executable region from StikDebug. While StikDebug prepares it, the whole app is paused by the debugger (heartbeat stopped) — that is normal for a few seconds. If it stays frozen well past that, universal.js is not servicing: force-quit, relaunch, re-request JIT, run again.")
                             .font(.body)
+                        if !tapLog.isEmpty {
+                            Text(tapLog).font(.callout.monospaced())
+                        }
                     }
                     ForEach(gate2Commands) { cmd in
                         Button(cmd.label) { runGate2([cmd]) }
@@ -226,7 +237,32 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear { refreshDiagnostics() }
-        .onReceive(heartbeatTimer) { heartbeat = $0 }
+        .onChange(of: scenePhase) { phase in
+            // Returning from StikDebug: diagnostics must reflect the
+            // attach that just happened, not the pre-attach snapshot
+            // (v0.2.5 screenshot showed CS_DEBUGGED: no + "no
+            // acquisition attempted yet" during a frozen run because
+            // diagnostics only refreshed onAppear/manual/after-run).
+            if phase == .active { refreshDiagnostics() }
+        }
+        .onReceive(heartbeatTimer) { now in
+            heartbeat = now
+            // Live diagnostics once a second: P_TRACED and the
+            // acquisition log stay current while a run is active.
+            refreshDiagnostics()
+            // v0.2.6: prepare the executable region IMMEDIATELY when
+            // the debugger attaches, while universal.js is in its
+            // dispatch loop. Deferring the TXM brk until a command
+            // tap froze on device even with the debugger attached:
+            // by tap time the script may no longer be servicing
+            // breakpoints, and the brk stops the whole process.
+            let traced = lp_jit_traced()
+            if traced == 1 && lastTraced != 1 && lp_region_ready() == 0
+                && !preparing && !running && !gate2Running {
+                startPrepare()
+            }
+            lastTraced = traced
+        }
     }
 
     @ViewBuilder
@@ -268,6 +304,25 @@ struct ContentView: View {
         }
     }
 
+    func startPrepare() {
+        preparing = true
+        prepareStatus = "Debugger attached — preparing executable region now (app pauses briefly while StikDebug prepares it)…"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                var errBuf = [CChar](repeating: 0, count: 768)
+                let rc = lp_prepare_region(&errBuf, errBuf.count)
+                let err = String(cString: errBuf)
+                DispatchQueue.main.async {
+                    preparing = false
+                    prepareStatus = rc == 0
+                        ? "Executable region ready. Tap a Gate 2 command."
+                        : "Region prepare failed: \(err)"
+                    refreshDiagnostics()
+                }
+            }
+        }
+    }
+
     func heartbeatText() -> String {
         guard let start = runStartedAt else { return "" }
         let elapsed = Int(heartbeat.timeIntervalSince(start))
@@ -275,6 +330,8 @@ struct ContentView: View {
     }
 
     func runTest() {
+        tapLog = "tap Gate 1 at \(Date()) mainThread=\(Thread.isMainThread) P_TRACED=\(lp_jit_traced())"
+        refreshDiagnostics()
         running = true
         runStartedAt = Date()
         heartbeat = Date()
@@ -332,6 +389,8 @@ struct ContentView: View {
     }
 
     func runGate2(_ commands: [Gate2Command]) {
+        tapLog = "tap Gate 2 \(commands.first?.label ?? "") at \(Date()) mainThread=\(Thread.isMainThread) P_TRACED=\(lp_jit_traced())"
+        refreshDiagnostics()
         gate2Running = true
         gate2RunningLabel = commands.first?.label ?? ""
         runStartedAt = Date()

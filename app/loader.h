@@ -95,6 +95,19 @@ uint64_t lp_native_bench(void);
  * get-task-allow / allow-jit / dynamic-codesigning entitlement presence,
  * cached-region state. Written into buf, always NUL-terminated. */
 void lp_jit_diagnostics(char *buf, size_t len);
+/* 1 if a debugger is attached right now (P_TRACED), 0 if not,
+ * -1 unknown. CS_DEBUGGED is sticky and does NOT imply this. */
+int lp_jit_traced(void);
+/* Prepare/cache the executable region NOW (Gate 2 size), while the
+ * StikDebug script is freshly attached and in its dispatch loop.
+ * v0.2.6: deferring the TXM prepare brk until a command tap (long
+ * after attach) froze on device even with the debugger attached --
+ * by tap time the script may no longer be servicing breakpoints,
+ * and a brk then stops the whole process. The integration order is:
+ * attach -> prepare -> detach -> workload. Returns 0 on success. */
+int lp_prepare_region(char *err, size_t errlen);
+/* 1 if a probe-verified region is already cached. */
+int lp_region_ready(void);
 
 /* --- internals exposed for host unit tests --- */
 #define LP_SVC_ENCODING 0xd4000001u

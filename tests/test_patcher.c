@@ -515,6 +515,10 @@ int main(int argc, char **argv) {
                   "diagnostics include region acquisition log");
             CHECK(strstr(diag, "executable region:") != NULL,
                   "diagnostics include executable region method");
+            CHECK(strstr(diag, "P_TRACED") != NULL,
+                  "diagnostics include live P_TRACED attachment");
+            CHECK(lp_jit_traced() >= -1 && lp_jit_traced() <= 1,
+                  "lp_jit_traced returns -1/0/1");
         }
         char cwd[64];
         long cw = lp_shim((long)(uintptr_t)cwd, sizeof cwd, 0, 0, 0, 0, 17);

@@ -49,6 +49,7 @@ command buffers, host replays them through MoltenVK/Metal
 - **Gate 1 PASSED on device (2026-12-15, v0.1.3)**: guest median
   0.127s vs native 0.245s (different compiler flags; the point is no
   emulation tax), checksums matched, clean exit.
+- **Gate 2 (v0.2.6, awaiting device verdict)** — v0.2.6 audit: acquisition gated on live P_TRACED attachment (CS_DEBUGGED is sticky and stays set after detach, so the old gate could issue the TXM brk with no script listening and stop the whole process); no debugger now = plain error, no brk. Region shrunk 14MB -> ~6.5MB (script touches one byte per 16KB page while the process is stopped). Diagnostics refresh live (1s + on return from StikDebug) instead of a stale pre-attach snapshot.
 - **Gate 2 (v0.2.5, awaiting device verdict)** — v0.2.1 got ld.so
   through 11 syscalls and ~1MB of arena (libraries loading), then
   SIGBUSed at `dc zva, x3` in ld.so `memset` (VA 0x1eee4): the real

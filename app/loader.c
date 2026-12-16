@@ -28,6 +28,7 @@
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
+#include <sys/sysctl.h>
 #ifndef MAP_JIT
 #define MAP_JIT 0x0800
 #endif
@@ -109,7 +110,7 @@ static int g_tpidr_sites;
 static uintptr_t g_last_fault_tpidr_raw;
 
 /* ---------- Gate 2 state: virtual FS, fd table, arena ----------
- * The executable region is laid out as: [arena 12MB][trampolines 2MB]
+ * The executable region is laid out as: [arena 6MB][trampolines 512KB]
  * [smoke page]. The arena is a bump allocator reset per command; it
  * holds the main image, ld.so, every library ld.so maps PROT_EXEC,
  * and PROT_NONE reservations ld.so makes before mapping segments
@@ -117,8 +118,14 @@ static uintptr_t g_last_fault_tpidr_raw;
  * (reclaimed by the per-command reset); that is a documented
  * simplification, safe because commands are short-lived and the arena
  * is sized for the whole library set several times over. */
-#define LP_ARENA_SZ   (12u << 20)
-#define LP_TRAMP_AREA (2u << 20)
+/* v0.2.6: region shrunk 14MB -> ~6.5MB. The StikDebug script prepares
+ * the region by writing one byte per 16KB page through the debugger
+ * while the whole process is stopped at the brk, so every extra MB
+ * is 64 more debugger round-trips with the UI/heartbeat frozen.
+ * Measured spans: ls+ld.so+libc+libselinux+libcap+libpcre2 ~3.7MB;
+ * trampolines for ~2500 patched sites ~120KB. 6MB+512KB is ample. */
+#define LP_ARENA_SZ   (6u << 20)
+#define LP_TRAMP_AREA (512u << 10)
 #define LP_REGION_NEED (LP_ARENA_SZ + LP_TRAMP_AREA + 16384u)
 static size_t g_arena_off;      /* bump offset inside arena */
 static size_t g_tramp_off;      /* bump offset inside trampoline area */
@@ -221,6 +228,23 @@ static uint32_t lp_cs_status(void) {
     if (csops(getpid(), LP_CS_OPS_STATUS, &flags, sizeof flags) != 0) return 0;
     return flags;
 }
+/* Is a debugger attached RIGHT NOW? CS_DEBUGGED is sticky: it stays
+ * set after the debugger detaches (we detach ourselves after a
+ * successful prepare), so gating the TXM brk on CS_DEBUGGED alone
+ * (v0.1.1-v0.2.5) can issue brk #0xf00d with no script listening --
+ * under a debugger that attached without universal.js that stops the
+ * whole process with no way to recover from inside. P_TRACED in
+ * kinfo_proc is the live-attachment bit. Returns 1 traced, 0 not,
+ * -1 unknown (sysctl failed). */
+#define LP_P_TRACED 0x00000800
+static int lp_debugger_traced(void) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
+    struct kinfo_proc kp;
+    size_t len = sizeof kp;
+    memset(&kp, 0, sizeof kp);
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0) return -1;
+    return (kp.kp_proc.p_flag & LP_P_TRACED) ? 1 : 0;
+}
 /* SecTask entitlement query via dlsym (Security SPI; sideload workflow). */
 static int lp_entitlement_bool(const char *name) {
     typedef void *(*create_fn)(void *);
@@ -253,6 +277,7 @@ static int lp_entitlement_bool(const char *name) {
 }
 #else
 static uint32_t lp_cs_status(void) { return 0; }
+static int lp_debugger_traced(void) { return -1; }
 static int lp_entitlement_bool(const char *name) { (void)name; return -1; }
 #endif
 
@@ -276,6 +301,7 @@ void lp_jit_diagnostics(char *buf, size_t len) {
         "pid: %d\n"
         "csops status: 0x%08x\n"
         "CS_DEBUGGED: %s\n"
+        "debugger attached now (P_TRACED): %s\n"
         "CS_GET_TASK_ALLOW: %s\n"
         "CS_ADHOC: %s  CS_RUNTIME: %s  CS_SIGNED: %s\n"
         "entitlement get-task-allow: %s\n"
@@ -284,7 +310,9 @@ void lp_jit_diagnostics(char *buf, size_t len) {
         "executable region: %s (%zu bytes)\n"
         "region acquisition:\n%s\n",
         (int)getpid(), cs,
-        (cs & LP_CS_DEBUGGED) ? "YES (debugger attached)" : "no",
+        (cs & LP_CS_DEBUGGED) ? "YES (was attached at some point; sticky)" : "no",
+        lp_debugger_traced() > 0 ? "YES" :
+            lp_debugger_traced() == 0 ? "no" : "unknown",
         (cs & LP_CS_GET_TASK_ALLOW) ? "yes" : "no",
         (cs & LP_CS_ADHOC) ? "yes" : "no",
         (cs & LP_CS_RUNTIME) ? "yes" : "no",
@@ -295,6 +323,8 @@ void lp_jit_diagnostics(char *buf, size_t len) {
         lp_method_name(g_method), g_region_sz, g_acquire_log);
 }
 
+
+int lp_jit_traced(void) { return lp_debugger_traced(); }
 
 /* ---------- svc scan / branch encode (host-testable) ---------- */
 int lp_scan_svc(const uint32_t *buf, size_t len, uint64_t base_va,
@@ -2355,19 +2385,28 @@ static int lp_acquire_region(size_t need, char *err, size_t errlen) {
 #endif
 
     uint32_t cs = lp_cs_status();
-    if (!(cs & LP_CS_DEBUGGED)) {
-        lp_acquire_logf("CS_DEBUGGED clear (csops=0x%08x); TXM protocol "
-                        "not attempted", cs);
+    int traced = lp_debugger_traced();
+    if (traced == 0) {
+        /* v0.2.6: gate on live attachment (P_TRACED), not sticky
+         * CS_DEBUGGED. No debugger now => plain error, NO brk issued.
+         * A brk with no script servicing it stops the whole process
+         * (heartbeat, watchdog, UI) with no in-process recovery --
+         * that is the v0.2.4/v0.2.5 freeze signature. */
+        lp_acquire_logf("no debugger attached now (P_TRACED clear, "
+                        "csops=0x%08x, CS_DEBUGGED %s); TXM brk NOT issued",
+                        cs, (cs & LP_CS_DEBUGGED) ? "set (sticky)" : "clear");
         snprintf(err, errlen,
-                 "JIT executable mapping refused (MAP_JIT: %s) and no debugger "
-                 "is attached (csops=0x%08x, CS_DEBUGGED clear). Tap "
-                 "\"Request JIT from StikDebug\", approve the request, then "
-                 "run again — or launch LinuxPad from StikDebug's JIT tab "
-                 "with the universal.js script.",
-                 strerror(mapjit_errno), cs);
+                 "No debugger is attached right now (P_TRACED clear, "
+                 "csops=0x%08x), so the StikDebug region request was not "
+                 "sent. Tap \"Request JIT from StikDebug\", approve the "
+                 "request, wait until diagnostics say \"debugger attached "
+                 "now (P_TRACED): YES\", then run again. (MAP_JIT: %s.)",
+                 cs, strerror(mapjit_errno));
         return -1;
     }
-    lp_acquire_logf("CS_DEBUGGED: yes (csops=0x%08x)", cs);
+    lp_acquire_logf("debugger attached now (P_TRACED %s, csops=0x%08x); "
+                    "preparing %zu bytes (%zu pages for the script to touch)",
+                    traced > 0 ? "yes" : "unknown", cs, size, size / 16384);
 
     /* 2. StikDebug TXM protocol: ask the attached debugger's universal
      * script to prepare an RX region (brk #0xf00d, x16=1, NULL address
@@ -2527,6 +2566,13 @@ static int lp_acquire_region(size_t need, char *err, size_t errlen) {
              "the app, make sure the universal.js script is selected "
              "for LinuxPad.", cs, txm_fail);
     return -1;
+}
+
+int lp_prepare_region(char *err, size_t errlen) {
+    return lp_acquire_region(LP_REGION_NEED, err, errlen);
+}
+int lp_region_ready(void) {
+    return g_rx && g_region_sz >= LP_REGION_NEED;
 }
 
 /* ---------- arena / trampoline allocation + patching (Gate 2) ---------- */
