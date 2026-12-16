@@ -15,6 +15,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -80,6 +81,26 @@ static int g_exit_code;
 static uintptr_t g_crumb_region, g_crumb_bias, g_crumb_lo, g_crumb_entry;
 static volatile long g_last_syscall_nr;
 static volatile long g_syscall_count;
+/* Spin detection (v0.2.4): consecutive repeats of one syscall number.
+ * A guest looping on futex/getdents64/read looks identical to a freeze
+ * from the UI; breadcrumbs report the repeat count so the timeout
+ * report names the spinning syscall. */
+static volatile long g_repeat_nr;
+static volatile long g_repeat_count;
+static volatile long g_repeat_max;
+static volatile long g_last_a0, g_last_a1, g_last_a2;
+/* Per-run watchdog (v0.2.4): a guest that hangs (futex retry loop,
+ * stdin wait, atomic livelock, huge sleep) froze Run-all with no
+ * report. A watchdog thread SIGALRMs the guest thread after
+ * LP_WATCHDOG_SECONDS; the signal handler records pc/lr/sp and
+ * longjmps out with jump code 4, so the run reports a plain timeout
+ * with breadcrumbs instead of freezing. */
+#define LP_WATCHDOG_SECONDS 10
+static volatile sig_atomic_t g_watchdog_fired;
+static volatile sig_atomic_t g_watchdog_done;
+static volatile sig_atomic_t g_watchdog_gen;
+int lp_watchdog_seconds(void) { return LP_WATCHDOG_SECONDS; }
+long lp_syscall_repeat_max(void) { return g_repeat_max; }
 static uintptr_t g_last_fault_lr, g_last_fault_sp;
 static char g_smoke_result[256];
 /* Virtual guest TPIDR_EL0 (see loader.h). Host cell, reset per run. */
@@ -825,6 +846,7 @@ enum {
     SYS_listxattr = 11, SYS_llistxattr = 12, SYS_flistxattr = 13,
     SYS_tgkill = 131, SYS_getresuid = 148, SYS_getresgid = 150,
     SYS_getpgid = 155, SYS_getgroups = 158,
+    SYS_pselect6 = 72, SYS_ppoll = 73, SYS_epoll_pwait = 22,
 };
 
 static const char *sys_name(long nr) {
@@ -884,6 +906,8 @@ static const char *sys_name(long nr) {
     case SYS_listxattr: return "listxattr";
     case SYS_llistxattr: return "llistxattr";
     case SYS_flistxattr: return "flistxattr";
+    case SYS_pselect6: return "pselect6"; case SYS_ppoll: return "ppoll";
+    case SYS_epoll_pwait: return "epoll_pwait";
     default: return "?";
     }
 }
@@ -946,6 +970,10 @@ static int lp_host_map_known(uintptr_t addr);
 long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     g_last_syscall_nr = nr;
     g_syscall_count++;
+    g_last_a0 = a0; g_last_a1 = a1; g_last_a2 = a2;
+    if (nr == g_repeat_nr) {
+        if (++g_repeat_count > g_repeat_max) g_repeat_max = g_repeat_count;
+    } else { g_repeat_nr = nr; g_repeat_count = 1; }
     long ret;
     switch (nr) {
     case SYS_write: {
@@ -1141,11 +1169,19 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
                                            (uint64_t)de->d_ino,
                                            e->dir_cookie + 1, type,
                                            de->d_name);
-            if (rl == 0) { seekdir(e->d, pos); break; }
+            if (rl == 0) {
+                seekdir(e->d, pos);
+                /* First entry does not fit: Linux returns -EINVAL.
+                 * Returning 0 would read as EOF to some callers and
+                 * as "retry" to others -- a hang either way. */
+                if (used == 0) { ret = -L_EINVAL; goto getdents_done; }
+                break;
+            }
             used += rl;
             e->dir_cookie++;
         }
         ret = (long)used;
+    getdents_done:
         break;
     }
     case SYS_newfstatat: {
@@ -1345,9 +1381,29 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     }
     case SYS_nanosleep:
     case SYS_clock_nanosleep: {
+        /* clock_nanosleep with TIMER_ABSTIME (flags a1 & 1) takes an
+         * absolute deadline: treating it as relative sleeps for
+         * ~epoch seconds, i.e. an app freeze (v0.2.4 suspect).
+         * Convert to a delta, and cap any single sleep at 2s,
+         * reporting the remainder honestly via rem. */
         const long *req = (const long *)(uintptr_t)(nr == SYS_nanosleep ? a0 : a2);
-        struct timespec ts = { req[0], req[1] };
+        long *rem = (long *)(uintptr_t)(nr == SYS_nanosleep ? a1 : a3);
+        double want = (double)req[0] + (double)req[1] / 1e9;
+        if (nr == SYS_clock_nanosleep && (a1 & 1)) {
+            struct timespec now;
+            clock_gettime(a0 == 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+            want -= (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+        }
+        if (want < 0) want = 0;
+        double capped = want > 2.0 ? 2.0 : want;
+        struct timespec ts = { (time_t)capped,
+                               (long)((capped - (double)(time_t)capped) * 1e9) };
         nanosleep(&ts, NULL);
+        if (rem) {
+            double left = want - capped;
+            rem[0] = (long)left;
+            rem[1] = (long)((left - (double)(long)left) * 1e9);
+        }
         ret = 0;
         break;
     }
@@ -1524,12 +1580,16 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
          * forever in real Linux too, so report -ETIMEDOUT instead of
          * hanging the app. WAKE/REQUEUE wake nobody: 0. */
         int op = (int)a1 & 0x7f; /* strip FUTEX_PRIVATE/CLOCK flags */
-        if (op == 0) {            /* FUTEX_WAIT */
+        if (op == 0 || op == 9) { /* FUTEX_WAIT / FUTEX_WAIT_BITSET:
+                                   * glibc timed waits use BITSET; it
+                                   * was -ENOSYS, which some glibc paths
+                                   * retry instead of failing. */
             uint32_t val;
             memcpy(&val, (const void *)(uintptr_t)a0, 4);
             ret = (val != (uint32_t)a2) ? -L_EAGAIN : -L_ETIMEDOUT;
-        } else if (op == 1 || op == 3 || op == 4) {
-            ret = 0;              /* WAKE / REQUEUE / CMP_REQUEUE */
+        } else if (op == 1 || op == 3 || op == 4 || op == 10) {
+            ret = 0;              /* WAKE / REQUEUE / CMP_REQUEUE /
+                                     WAKE_BITSET */
         } else {
             ret = -L_ENOSYS;
         }
@@ -1615,7 +1675,10 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     case SYS_sched_getaffinity: {
         unsigned char *mask = (unsigned char *)(uintptr_t)a2;
         memset(mask, 0, (size_t)a1);
-        if (a1 >= 1) mask[0] = 0x0f; /* pretend 4 CPUs */
+        if (a1 >= 1) mask[0] = 0x01; /* 1 CPU: guest is single-threaded;
+                                     * claiming 4 makes glibc size malloc
+                                     * arenas/locks for threads that
+                                     * cannot exist (clone is ENOSYS) */
         ret = (long)a1;
         break;
     }
@@ -1698,6 +1761,65 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     case SYS_rseq:
         /* glibc disables rseq when registration fails. */
         ret = -L_ENOSYS;
+        break;
+    case SYS_ppoll: {
+        /* a0=pollfds a1=nfds a2=timeout(timespec*) . No guest fd can
+         * become ready asynchronously (stdin is EOF, files are plain
+         * reads), so report readiness immediately for stdio/file fds
+         * and otherwise sleep the timeout capped at 100ms, then 0.
+         * Never block forever on a NULL timeout. */
+        unsigned char *fds = (unsigned char *)(uintptr_t)a0;
+        long ready = 0;
+        for (long i = 0; i < a1; i++) {
+            int fd; short events, revents = 0;
+            memcpy(&fd, fds + i * 8, 4);
+            memcpy(&events, fds + i * 8 + 4, 2);
+            lp_fd *e = lp_fd_get(fd);
+            if (!e) revents = 0x20;            /* POLLNVAL */
+            else {
+                if (events & 0x1) revents |= 0x1;   /* POLLIN: EOF/file */
+                if (events & 0x4) revents |= 0x4;   /* POLLOUT */
+                if (e->kind == LP_FD_STDIO) revents |= 0x10; /* POLLHUP */
+            }
+            memcpy(fds + i * 8 + 6, &revents, 2);
+            if (revents) ready++;
+        }
+        if (!ready) {
+            double t = 0.1;
+            if (a2) {
+                const long *to = (const long *)(uintptr_t)a2;
+                t = (double)to[0] + (double)to[1] / 1e9;
+                if (t > 0.1) t = 0.1;
+                if (t < 0) t = 0;
+            }
+            struct timespec ts = { 0, (long)(t * 1e9) };
+            nanosleep(&ts, NULL);
+        }
+        ret = ready;
+        break;
+    }
+    case SYS_pselect6: {
+        /* a0=nfds a4=timeout. Same no-async-readiness model: sleep
+         * capped, report 0 ready (timeout). Zeroing the fd sets is
+         * the caller's job on timeout per POSIX; do it here. */
+        for (int i = 1; i <= 3; i++) {
+            long set = (i == 1) ? a1 : (i == 2) ? a2 : a3;
+            if (set) memset((void *)(uintptr_t)set, 0, 128);
+        }
+        double t = 0.1;
+        if (a4) {
+            const long *to = (const long *)(uintptr_t)a4;
+            t = (double)to[0] + (double)to[1] / 1e9;
+            if (t > 0.1) t = 0.1;
+            if (t < 0) t = 0;
+        }
+        struct timespec ts = { 0, (long)(t * 1e9) };
+        nanosleep(&ts, NULL);
+        ret = 0;
+        break;
+    }
+    case SYS_epoll_pwait:
+        ret = -L_ENOSYS; /* no epoll in Gate 2; logged, not faked */
         break;
     default:
         ret = -L_ENOSYS; /* logged below, never faked as success */
@@ -1920,12 +2042,14 @@ static uintptr_t g_last_fault_pc;
  * C must not run with a guest x18. */
 static volatile sig_atomic_t g_in_handler;
 void lp_guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
+    if (sig == SIGALRM && (!g_watchdog_fired || !g_guest_active))
+        return; /* stray/disarm race: never kill the app */
     if (!g_guest_active) {
         signal(sig, SIG_DFL);
         raise(sig);
         return;
     }
-    if (g_in_handler) {
+    if (g_in_handler && sig != SIGALRM) {
         /* Fault inside the handler itself (or a second trap while
          * emulating): do not recurse until the app dies (v0.2 second
          * ls run crashed to home screen). Report as a guest trap. */
@@ -1951,7 +2075,7 @@ void lp_guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
                        g_rw + (g_last_fault_pc - (uintptr_t)g_rx), 4);
         }
     }
-    if ((sig == SIGSEGV || sig == SIGBUS) && info && g_rx) {
+    if (sig != SIGALRM && (sig == SIGSEGV || sig == SIGBUS) && info && g_rx) {
         uintptr_t addr = (uintptr_t)info->si_addr;
         if (addr >= (uintptr_t)g_rx && addr < (uintptr_t)g_rx + g_region_sz) {
             ucontext_t *uc = (ucontext_t *)uctx;
@@ -2004,14 +2128,14 @@ void lp_guest_signal_handler(int sig, siginfo_t *info, void *uctx) {
 #endif
     g_guest_signal = sig;
     g_in_handler = 0;
-    siglongjmp(g_exit_jmp, 3);
+    siglongjmp(g_exit_jmp, sig == SIGALRM ? 4 : 3);
 }
 
 
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
 extern void lp_signal_entry(int sig, siginfo_t *info, void *uctx);
 #endif
-static void lp_install_guest_handlers(struct sigaction olds[4]) {
+static void lp_install_guest_handlers(struct sigaction olds[5]) {
     /* Run the handler on a dedicated host altstack, never the guest
      * stack: guest sp may be near its limit or corrupted, and handler
      * frames on it would fault recursively. Installed once. */
@@ -2041,12 +2165,53 @@ static void lp_install_guest_handlers(struct sigaction olds[4]) {
     sigaction(SIGBUS, &sa, &olds[2]);
     /* Guest brk (glibc trap/abort paths) must report, not kill the app. */
     sigaction(SIGTRAP, &sa, &olds[3]);
+    /* Watchdog SIGALRM. Deliberately never restored to the previous
+     * disposition: a watchdog signal already in flight when a run
+     * ends must land in our handler (which ignores it when not
+     * fired/active), not in SIG_DFL, which would kill the app. */
+    sigaction(SIGALRM, &sa, &olds[4]);
 }
-static void lp_restore_handlers(struct sigaction olds[4]) {
+static void lp_restore_handlers(struct sigaction olds[5]) {
     sigaction(SIGILL, &olds[0], NULL);
     sigaction(SIGSEGV, &olds[1], NULL);
     sigaction(SIGBUS, &olds[2], NULL);
     sigaction(SIGTRAP, &olds[3], NULL);
+    /* SIGALRM handler stays installed (see install comment). */
+}
+
+typedef struct { pthread_t guest; int gen; } lp_watchdog_arg;
+static void *lp_watchdog_thread(void *argp) {
+    lp_watchdog_arg *arg = (lp_watchdog_arg *)argp;
+    sigset_t set; sigemptyset(&set); sigaddset(&set, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    for (int i = 0; i < LP_WATCHDOG_SECONDS * 20; i++) {
+        if (g_watchdog_done || arg->gen != g_watchdog_gen) { free(arg); return NULL; }
+        struct timespec ts = { 0, 50 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (!g_watchdog_done && arg->gen == g_watchdog_gen && g_guest_active) {
+        g_watchdog_fired = 1;
+        pthread_kill(arg->guest, SIGALRM);
+    }
+    free(arg);
+    return NULL;
+}
+static void __attribute__((unused)) lp_watchdog_start(void) {
+    g_watchdog_fired = 0;
+    g_watchdog_done = 0;
+    int gen = ++g_watchdog_gen;
+    lp_watchdog_arg *arg = malloc(sizeof *arg);
+    if (!arg) return;
+    arg->guest = pthread_self();
+    arg->gen = gen;
+    pthread_t th;
+    if (pthread_create(&th, NULL, lp_watchdog_thread, arg) == 0)
+        pthread_detach(th);
+    else free(arg);
+}
+static void __attribute__((unused)) lp_watchdog_stop(void) {
+    g_watchdog_done = 1;
+    g_watchdog_gen++; /* invalidate any in-flight watchdog thread */
 }
 
 /* Implemented in shim_asm.S (arm64). On other hosts (unit tests) the
@@ -2473,6 +2638,9 @@ static void lp_reset_run_state(void) {
     g_exit_code = 0; g_guest_signal = 0;
     g_crumb_region = g_crumb_bias = g_crumb_lo = g_crumb_entry = 0;
     g_last_syscall_nr = -1; g_syscall_count = 0;
+    g_repeat_nr = -1; g_repeat_count = 0; g_repeat_max = 0;
+    g_last_a0 = g_last_a1 = g_last_a2 = 0;
+    g_watchdog_fired = 0; g_watchdog_done = 1;
     g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
     g_last_fault_addr = 0; g_last_fault_instr = 0;
     g_emulated_faults = 0;
@@ -2508,7 +2676,7 @@ static int lp_run_smoke(size_t smoke_off) {
     lp_region_write_end((uintptr_t)smoke_rx, PAGE_SZ);
     unsigned char *sstack = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    struct sigaction olds[4];
+    struct sigaction olds[5];
     lp_install_guest_handlers(olds);
     g_emulated_faults = 0;
     g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
@@ -2516,6 +2684,7 @@ static int lp_run_smoke(size_t smoke_off) {
     int sjump = sigsetjmp(g_exit_jmp, 1);
     if (sjump == 0) {
         g_guest_active = 1;
+        lp_watchdog_start();
         lp_enter_guest((void *)(uintptr_t)smoke_rx, sstack + 65536);
         g_guest_active = 0;
         snprintf(g_smoke_result, sizeof g_smoke_result,
@@ -2530,6 +2699,12 @@ static int lp_run_smoke(size_t smoke_off) {
         snprintf(g_smoke_result, sizeof g_smoke_result,
                  "smoke: FAIL exit=%d output=\"%s\"",
                  g_exit_code, g_out.buf ? g_out.buf : "");
+    } else if (sjump == 4) {
+        snprintf(g_smoke_result, sizeof g_smoke_result,
+                 "smoke: FAIL timed out after %ds pc=0x%lx lr=0x%lx",
+                 LP_WATCHDOG_SECONDS,
+                 (unsigned long)g_last_fault_pc,
+                 (unsigned long)g_last_fault_lr);
     } else {
         snprintf(g_smoke_result, sizeof g_smoke_result,
                  "smoke: FAIL signal %d pc=0x%lx lr=0x%lx sp=0x%lx "
@@ -2541,12 +2716,14 @@ static int lp_run_smoke(size_t smoke_off) {
                  (unsigned long)g_last_fault_addr, g_last_fault_instr);
     }
     g_guest_active = 0;
+    lp_watchdog_stop();
     lp_restore_handlers(olds);
     if (sstack != MAP_FAILED) munmap(sstack, 65536);
     free(g_out.buf); free(g_log.buf);
     g_out = (sbuf){0}; g_log = (sbuf){0};
     g_exit_code = 0; g_guest_signal = 0;
     g_last_syscall_nr = -1; g_syscall_count = 0; g_guest_tpidr = 0;
+    g_repeat_nr = -1; g_repeat_count = 0; g_repeat_max = 0;
     g_emulated_faults = 0;
     lp_fds_reset();
     return strncmp(g_smoke_result, "smoke: PASS", 11) == 0;
@@ -2875,7 +3052,7 @@ lp_result lp_run_guest(const char *elf_path) {
     g_last_fault_addr = 0; g_last_fault_instr = 0; g_last_fault_pc = 0;
 
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
-    struct sigaction olds[4];
+    struct sigaction olds[5];
     lp_install_guest_handlers(olds);
 
     struct timespec t0, t1;
@@ -2883,6 +3060,7 @@ lp_result lp_run_guest(const char *elf_path) {
     int jump = sigsetjmp(g_exit_jmp, 1);
     if (jump == 0) {
         g_guest_active = 1;
+        lp_watchdog_start();
         lp_enter_guest((void *)(uintptr_t)(e_entry + bias), (void *)sp);
         /* Guest should exit via shim; returning here is a failure. */
         g_guest_active = 0;
@@ -2890,6 +3068,22 @@ lp_result lp_run_guest(const char *elf_path) {
     } else if (jump == 2) {
         r.ok = 1;
         r.exit_code = g_exit_code;
+    } else if (jump == 4) {
+        snprintf(r.error, sizeof r.error,
+                 "guest timed out after %ds (watchdog) at pc=0x%lx "
+                 "lr=0x%lx sp=0x%lx instr=0x%08x after %d emulated "
+                 "faults, %ld syscalls (last: %s/%ld a0=0x%lx a1=0x%lx "
+                 "a2=0x%lx, max repeat %ld). Entry was 0x%lx.",
+                 LP_WATCHDOG_SECONDS,
+                 (unsigned long)g_last_fault_pc,
+                 (unsigned long)g_last_fault_lr,
+                 (unsigned long)g_last_fault_sp, g_last_fault_instr,
+                 (int)g_emulated_faults, (long)g_syscall_count,
+                 g_last_syscall_nr >= 0 ? sys_name(g_last_syscall_nr) : "none",
+                 (long)g_last_syscall_nr,
+                 (unsigned long)g_last_a0, (unsigned long)g_last_a1,
+                 (unsigned long)g_last_a2, (long)g_repeat_max,
+                 (unsigned long)g_crumb_entry);
     } else {
         snprintf(r.error, sizeof r.error,
                  "guest trapped with signal %d (%s) at pc=0x%lx "
@@ -2910,6 +3104,7 @@ lp_result lp_run_guest(const char *elf_path) {
                  (unsigned long)g_crumb_region);
     }
     g_guest_active = 0;
+    lp_watchdog_stop();
     clock_gettime(CLOCK_MONOTONIC, &t1);
     r.seconds = (double)(t1.tv_sec - t0.tv_sec) +
                 (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
@@ -2928,7 +3123,8 @@ done:
              "entry=0x%lx svc_sites=%d syscalls=%ld last_syscall=%s/%ld "
              "emulated_faults=%d fault_pc=0x%lx fault_lr=0x%lx "
              "fault_sp=0x%lx fault_addr=0x%lx fault_instr=0x%08x "
-             "tpidr_sites=%d patched_cache=%d guest_tpidr=0x%lx raw_tpidr=0x%lx",
+             "tpidr_sites=%d patched_cache=%d guest_tpidr=0x%lx raw_tpidr=0x%lx "
+             "repeat_max=%ld last_args=0x%lx,0x%lx,0x%lx",
              (unsigned long)g_crumb_region, g_region_sz,
              (unsigned long)g_crumb_bias, (unsigned long)g_crumb_lo,
              (unsigned long)g_crumb_entry, r.svc_sites,
@@ -2940,7 +3136,9 @@ done:
              (unsigned long)g_last_fault_sp,
              (unsigned long)g_last_fault_addr, g_last_fault_instr,
              g_tpidr_sites, g_patched_cache, (unsigned long)g_guest_tpidr,
-             (unsigned long)g_last_fault_tpidr_raw);
+             (unsigned long)g_last_fault_tpidr_raw, (long)g_repeat_max,
+             (unsigned long)g_last_a0, (unsigned long)g_last_a1,
+             (unsigned long)g_last_a2);
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
     return r;
@@ -3216,13 +3414,14 @@ lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
     g_last_fault_addr = 0; g_last_fault_instr = 0; g_last_fault_pc = 0;
 
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
-    struct sigaction olds[4];
+    struct sigaction olds[5];
     lp_install_guest_handlers(olds);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int jump = sigsetjmp(g_exit_jmp, 1);
     if (jump == 0) {
         g_guest_active = 1;
+        lp_watchdog_start();
         lp_enter_guest((void *)entry, (void *)sp);
         g_guest_active = 0;
         snprintf(r.error, sizeof r.error,
@@ -3230,6 +3429,24 @@ lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
     } else if (jump == 2) {
         r.ok = 1;
         r.exit_code = g_exit_code;
+    } else if (jump == 4) {
+        snprintf(r.error, sizeof r.error,
+                 "command timed out after %ds (watchdog): %s at pc=0x%lx "
+                 "lr=0x%lx sp=0x%lx instr=0x%08x after %d emulated "
+                 "faults, %ld syscalls (last: %s/%ld a0=0x%lx a1=0x%lx "
+                 "a2=0x%lx, max repeat %ld), arena used %zu bytes, "
+                 "patched svc=%d tpidr=%d cache=%d.",
+                 LP_WATCHDOG_SECONDS, guest_path,
+                 (unsigned long)g_last_fault_pc,
+                 (unsigned long)g_last_fault_lr,
+                 (unsigned long)g_last_fault_sp, g_last_fault_instr,
+                 (int)g_emulated_faults, (long)g_syscall_count,
+                 g_last_syscall_nr >= 0 ? sys_name(g_last_syscall_nr) : "none",
+                 (long)g_last_syscall_nr,
+                 (unsigned long)g_last_a0, (unsigned long)g_last_a1,
+                 (unsigned long)g_last_a2, (long)g_repeat_max,
+                 g_arena_off, g_patched_svc, g_patched_tpidr,
+                 g_patched_cache);
     } else {
         snprintf(r.error, sizeof r.error,
                  "guest trapped with signal %d (%s) at pc=0x%lx "
@@ -3250,6 +3467,7 @@ lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
                  g_arena_off, g_patched_svc, g_patched_tpidr);
     }
     g_guest_active = 0;
+    lp_watchdog_stop();
     clock_gettime(CLOCK_MONOTONIC, &t1);
     r.seconds = (double)(t1.tv_sec - t0.tv_sec) +
                 (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
@@ -3272,7 +3490,7 @@ done:
              "syscalls=%ld last_syscall=%s/%ld emulated_faults=%d "
              "fault_pc=0x%lx fault_lr=0x%lx fault_sp=0x%lx "
              "fault_addr=0x%lx fault_instr=0x%08x guest_tpidr=0x%lx "
-             "raw_tpidr=0x%lx cwd=%s",
+             "raw_tpidr=0x%lx repeat_max=%ld last_args=0x%lx,0x%lx,0x%lx cwd=%s",
              guest_path, (unsigned long)g_crumb_region, g_region_sz,
              g_arena_off, g_tramp_off,
              (unsigned long)g_crumb_entry, g_patched_svc, g_patched_tpidr,
@@ -3285,7 +3503,9 @@ done:
              (unsigned long)g_last_fault_sp,
              (unsigned long)g_last_fault_addr, g_last_fault_instr,
              (unsigned long)g_guest_tpidr,
-             (unsigned long)g_last_fault_tpidr_raw, g_cwd);
+             (unsigned long)g_last_fault_tpidr_raw, (long)g_repeat_max,
+             (unsigned long)g_last_a0, (unsigned long)g_last_a1,
+             (unsigned long)g_last_a2, g_cwd);
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
     return r;

@@ -92,11 +92,11 @@ jobs:
           echo "entitlements embedded: OK"
           mkdir -p build/Payload
           cp -R build/LinuxPad.app build/Payload/
-          cd build && zip -qry "LinuxPad v0.2.3.ipa" Payload
-          ls -lh "LinuxPad v0.2.3.ipa"
-          unzip -l "LinuxPad v0.2.3.ipa"
+          cd build && zip -qry "LinuxPad v0.2.4.ipa" Payload
+          ls -lh "LinuxPad v0.2.4.ipa"
+          unzip -l "LinuxPad v0.2.4.ipa"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LinuxPad-v0.2.3-unsigned
-          path: build/LinuxPad v0.2.3.ipa
+          name: LinuxPad-v0.2.4-unsigned
+          path: build/LinuxPad v0.2.4.ipa

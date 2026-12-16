@@ -88,6 +88,7 @@ struct ContentView: View {
     @State private var jitNote: String = ""
     @State private var gate2Results: [Gate2Result] = []
     @State private var gate2Running = false
+    @State private var gate2RunningLabel: String = ""
 
     func refreshDiagnostics() {
         var buf = [CChar](repeating: 0, count: 4096)
@@ -128,10 +129,11 @@ struct ContentView: View {
                     runTest()
                 }
                 .font(.title3).bold()
-                .disabled(running)
+                .disabled(running || gate2Running)
 
                 Button("Request JIT from StikDebug") { requestJIT() }
                     .font(.title3)
+                    .disabled(running || gate2Running)
                 if !jitNote.isEmpty {
                     Text(jitNote).font(.body)
                 }
@@ -148,11 +150,15 @@ struct ContentView: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Gate 2 commands").font(.title2).bold()
-                    Button(gate2Running ? "Running…" : "Run all Gate 2 commands") {
+                    Button(gate2Running ? "Running \(gate2RunningLabel)…" : "Run all Gate 2 commands") {
                         runGate2(gate2Commands)
                     }
                     .font(.title3).bold()
                     .disabled(gate2Running || running)
+                    if gate2Running {
+                        Text("Running \(gate2RunningLabel)… (\(lp_watchdog_seconds())s watchdog per command; a hung command reports a timeout instead of freezing)")
+                            .font(.body)
+                    }
                     ForEach(gate2Commands) { cmd in
                         Button(cmd.label) { runGate2([cmd]) }
                             .font(.body.monospaced())
@@ -301,18 +307,20 @@ struct ContentView: View {
 
     func runGate2(_ commands: [Gate2Command]) {
         gate2Running = true
+        gate2RunningLabel = commands.first?.label ?? ""
         gate2Results = []
         DispatchQueue.global(qos: .userInitiated).async {
             guard let rootfs = Bundle.main.path(forResource: "rootfs", ofType: nil) else {
                 DispatchQueue.main.async {
                     gate2Results = [Gate2Result(label: "rootfs",
                         error: "rootfs slice missing from app bundle.")]
-                    gate2Running = false
+                    gate2Running = false; gate2RunningLabel = ""
                 }
                 return
             }
             var results: [Gate2Result] = []
             for cmd in commands {
+                DispatchQueue.main.async { gate2RunningLabel = cmd.label }
                 var res = Gate2Result(label: cmd.label)
                 let cArgv: [UnsafePointer<CChar>?] =
                     cmd.argv.map { UnsafePointer(strdup($0)) }
@@ -348,6 +356,7 @@ struct ContentView: View {
             }
             DispatchQueue.main.async {
                 gate2Running = false
+                gate2RunningLabel = ""
                 refreshDiagnostics()
             }
         }

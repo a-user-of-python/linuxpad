@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0;
 #define CHECK(cond, msg) do { \
@@ -525,6 +526,86 @@ int main(int argc, char **argv) {
               "shim futex WAIT mismatch -> -EAGAIN");
         CHECK(lp_shim((long)(uintptr_t)&futex_word, 1, 1, 0, 0, 0, 98) == 0,
               "shim futex WAKE -> 0");
+        /* v0.2.4 hang-semantics regressions */
+        CHECK(lp_shim((long)(uintptr_t)&futex_word, 9, 5, 0, 0, 0, 98) == -110,
+              "shim futex WAIT_BITSET match -> -ETIMEDOUT (not ENOSYS/hang)");
+        CHECK(lp_shim((long)(uintptr_t)&futex_word, 10, 1, 0, 0, 0, 98) == 0,
+              "shim futex WAKE_BITSET -> 0");
+        CHECK(lp_watchdog_seconds() == 10, "watchdog is 10s per command");
+        for (int i = 0; i < 50; i++) lp_shim(0, 0, 0, 0, 0, 0, 124);
+        CHECK(lp_syscall_repeat_max() >= 50,
+              "spin detection counts repeated sched_yield");
+        {
+            /* clock_nanosleep TIMER_ABSTIME in the past must return
+             * immediately, not sleep for epoch seconds. */
+            long req[2] = { 1, 0 }; /* 1970 + 1s, absolute */
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long r = lp_shim(0, 1, (long)(uintptr_t)req, 0, 0, 0, 115);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double dt = (t1.tv_sec - t0.tv_sec) +
+                        (t1.tv_nsec - t0.tv_nsec) / 1e9;
+            CHECK(r == 0 && dt < 1.0,
+                  "clock_nanosleep abstime past returns immediately");
+        }
+        {
+            /* nanosleep huge request is capped, remainder reported. */
+            long req[2] = { 3600, 0 }, rem[2] = { 0, 0 };
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long r = lp_shim((long)(uintptr_t)req, (long)(uintptr_t)rem,
+                             0, 0, 0, 0, 101);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double dt = (t1.tv_sec - t0.tv_sec) +
+                        (t1.tv_nsec - t0.tv_nsec) / 1e9;
+            CHECK(r == 0 && dt < 3.0 && rem[0] > 3000,
+                  "nanosleep capped at 2s with honest remainder");
+        }
+        {
+            /* ppoll on stdin: EOF readable + HUP, returns at once;
+             * ppoll with no fds and NULL timeout must not hang. */
+            unsigned char pfd[8] = {0};
+            int fd0 = 0; short ev = 1;
+            memcpy(pfd, &fd0, 4); memcpy(pfd + 4, &ev, 2);
+            long r = lp_shim((long)(uintptr_t)pfd, 1, 0, 0, 0, 0, 73);
+            short rev; memcpy(&rev, pfd + 6, 2);
+            CHECK(r == 1 && (rev & 0x11) == 0x11,
+                  "ppoll stdin -> POLLIN|POLLHUP immediately");
+            CHECK(lp_shim(0, 0, 0, 0, 0, 0, 73) == 0,
+                  "ppoll no fds NULL timeout -> 0, no hang");
+            CHECK(lp_shim(0, 0, 0, 0, 0, 0, 72) == 0,
+                  "pselect6 NULL timeout -> 0, no hang");
+        }
+        {
+            unsigned char mask[128] = {0};
+            long r = lp_shim(0, sizeof mask, (long)(uintptr_t)mask,
+                             0, 0, 0, 123);
+            CHECK(r == (long)sizeof mask && mask[0] == 0x01,
+                  "sched_getaffinity reports 1 CPU (single-threaded)");
+        }
+        {
+            /* getdents64 with a too-small buffer -> -EINVAL, not 0. */
+            const char *root_path = "/";
+            long dfd = lp_shim(-100, (long)(uintptr_t)root_path,
+                               0, 0, 0, 0, 56);
+            CHECK(dfd >= 3, "openat / for getdents test");
+            if (dfd >= 3) {
+                unsigned char tiny[8];
+                CHECK(lp_shim(dfd, (long)(uintptr_t)tiny, sizeof tiny,
+                              0, 0, 0, 61) == -22,
+                      "getdents64 tiny buffer -> -EINVAL (not 0/hang)");
+                unsigned char big[8192];
+                long n = lp_shim(dfd, (long)(uintptr_t)big, sizeof big,
+                                 0, 0, 0, 61);
+                CHECK(n > 0, "getdents64 / returns entries");
+                lp_shim(dfd, 0, 0, 0, 0, 0, 57);
+            }
+        }
+        {
+            char one = 0;
+            CHECK(lp_shim(0, (long)(uintptr_t)&one, 1, 0, 0, 0, 63) == 0,
+                  "read stdin -> EOF immediately");
+        }
     }
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;

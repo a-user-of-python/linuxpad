@@ -79,6 +79,14 @@ size_t lp_encode_dirent64(unsigned char *buf, size_t cap, uint64_t ino,
                           uint64_t off, unsigned char type,
                           const char *name);
 
+/* Per-run watchdog (v0.2.4): guest runs are interrupted after this
+ * many seconds and reported as a plain timeout with breadcrumbs,
+ * instead of freezing Run-all. */
+int lp_watchdog_seconds(void);
+/* Max consecutive repeats of one syscall number in the last run
+ * (spin detection for timeout breadcrumbs). Host-testable. */
+long lp_syscall_repeat_max(void);
+
 /* Native baseline: identical bench code compiled into the app. */
 uint64_t lp_native_bench(void);
 
