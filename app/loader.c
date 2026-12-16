@@ -141,11 +141,22 @@ static enum lp_method g_method;
  * failed StikDebug TXM prepare to the pre-TXM mprotect path, which on
  * TXM grants no execute at all, and cached that dead region for the
  * whole launch (smoke SIGBUS at first instruction). */
-static char g_acquire_log[1024] = "no acquisition attempted yet";
+static char g_acquire_log[1536] = "no acquisition attempted yet";
+static double g_acquire_t0; /* monotonic seconds at acquisition start */
+static double lp_mono_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
 static void lp_acquire_logf(const char *fmt, ...) {
     size_t used = strlen(g_acquire_log);
     if (used && used < sizeof g_acquire_log - 1)
         g_acquire_log[used++] = '\n';
+    /* Timestamp every line (v0.2.5): a freeze during acquisition
+     * leaves a log whose last line + timestamp names the step. */
+    int n = snprintf(g_acquire_log + used, sizeof g_acquire_log - used,
+                     "[t+%.2fs] ", g_acquire_t0 ? lp_mono_now() - g_acquire_t0 : 0.0);
+    if (n > 0) used += (size_t)n < sizeof g_acquire_log - used ? (size_t)n : 0;
     va_list ap; va_start(ap, fmt);
     vsnprintf(g_acquire_log + used, sizeof g_acquire_log - used, fmt, ap);
     va_end(ap);
@@ -2304,6 +2315,8 @@ static int lp_probe_executable(unsigned char *rx, unsigned char *rw,
 static int lp_acquire_region(size_t need, char *err, size_t errlen) {
     if (g_rx && g_region_sz >= need) return 0; /* cached, probe-verified */
     g_acquire_log[0] = 0;
+    g_acquire_t0 = lp_mono_now();
+    lp_acquire_logf("acquisition start: need %zu bytes", need);
     if (g_rx)
         lp_acquire_logf("cached region %zu bytes too small for %zu; "
                         "preparing a fresh bigger one (needs debugger "
@@ -2359,9 +2372,15 @@ static int lp_acquire_region(size_t need, char *err, size_t errlen) {
     /* 2. StikDebug TXM protocol: ask the attached debugger's universal
      * script to prepare an RX region (brk #0xf00d, x16=1, NULL address
      * selects fresh allocation), then alias it writable with vm_remap.
-     * Retried: the script may still be injecting when the user taps
-     * run, in which case the brk traps unserviced (SIGTRAP) or the
-     * script returns NULL. Both are logged distinctly. */
+     * v0.2.5: ONE attempt per run tap, after a settle delay. The
+     * v0.2.4 freeze (instant, UI never updated, watchdog dead) fits
+     * the debugger stopping the whole process at brk #0xf00d before
+     * universal.js entered its dispatch loop: CS_DEBUGGED appears at
+     * attach, but the script loop starts later, and a stopped
+     * process cannot run retry logic, the watchdog, or the UI.
+     * Retrying inside the process cannot fix that; a settle delay
+     * before the single brk, plus a plain error the user can act on
+     * (re-request JIT, tap run again), can. */
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
     {
         struct sigaction sa, old_trap;
@@ -2370,11 +2389,19 @@ static int lp_acquire_region(size_t need, char *err, size_t errlen) {
         sigemptyset(&sa.sa_mask);
         sigaction(SIGTRAP, &sa, &old_trap);
         void *rx = NULL;
-        for (int attempt = 1; attempt <= 3 && !rx; attempt++) {
-            if (attempt > 1) {
-                struct timespec ts = { 0, 250 * 1000 * 1000 };
-                nanosleep(&ts, NULL);
-            }
+        {
+            /* Settle: give universal.js time to reach its dispatch
+             * loop after attach (see above). Logged, so a freeze
+             * screenshot shows whether we got past this line. */
+            lp_acquire_logf("settling 750ms for universal.js dispatch "
+                            "loop, then single TXM prepare brk");
+            struct timespec ts = { 0, 750 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+            lp_acquire_logf("issuing TXM prepare brk #0xf00d (x16=1, "
+                            "x0=NULL, x1=%zu) -- if the app freezes "
+                            "here, universal.js is not servicing: "
+                            "force-quit, re-request JIT", size);
+            int attempt = 1;
             g_trap_fired = 0; g_trap_sig = 0;
             g_expecting_trap = 1;
             if (sigsetjmp(g_trap_jmp, 1) == 0)

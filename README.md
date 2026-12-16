@@ -49,7 +49,7 @@ command buffers, host replays them through MoltenVK/Metal
 - **Gate 1 PASSED on device (2026-12-15, v0.1.3)**: guest median
   0.127s vs native 0.245s (different compiler flags; the point is no
   emulation tax), checksums matched, clean exit.
-- **Gate 2 (v0.2.4, awaiting device verdict)** — v0.2.1 got ld.so
+- **Gate 2 (v0.2.5, awaiting device verdict)** — v0.2.1 got ld.so
   through 11 syscalls and ~1MB of arena (libraries loading), then
   SIGBUSed at `dc zva, x3` in ld.so `memset` (VA 0x1eee4): the real
   DCZID_EL0 advertises cache-line zeroing allowed, but executing
@@ -80,6 +80,19 @@ command buffers, host replays them through MoltenVK/Metal
   error naming the TXM failure if its probe faults — re-requesting
   JIT can then still fix the launch instead of being poisoned by a
   cached dead region.
+  v0.2.4 then froze INSTANTLY on Run-all on device: buttons still
+  blue, no Running state, watchdog never fired. That fits the
+  debugger stopping the whole process at the TXM prepare
+  `brk #0xf00d` before universal.js reached its dispatch loop
+  (CS_DEBUGGED appears at attach; the script loop starts later) --
+  a stopped process runs no UI, watchdog, or retry logic, and the
+  background thread reached the brk before SwiftUI's first render
+  of the running state. v0.2.5: UI renders Running + a 1s heartbeat
+  (alive vs stopped is visible) and a plain freeze warning BEFORE
+  any acquisition work (0.35s render-first delay), acquisition log
+  lines are timestamped, and TXM prepare is a single attempt after
+  a 750ms settle delay for the script loop (in-process retries
+  cannot run in a stopped process; a plain error + re-tap can).
   v0.2.3 then froze during Run-all on device (which command is
   unknown, no screenshot): a guest hang looked identical to an app
   freeze. v0.2.4 adds a per-command 10s watchdog (watchdog thread

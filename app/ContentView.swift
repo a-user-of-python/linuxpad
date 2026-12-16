@@ -89,6 +89,13 @@ struct ContentView: View {
     @State private var gate2Results: [Gate2Result] = []
     @State private var gate2Running = false
     @State private var gate2RunningLabel: String = ""
+    @State private var runStartedAt: Date? = nil
+    @State private var heartbeat = Date()
+    // 1s UI heartbeat while a run is active: if the seconds keep
+    // ticking the app is alive (guest/acquisition working); if they
+    // stop, the whole process is stopped (debugger holding it at
+    // the TXM brk) -- that distinction is the v0.2.5 diagnostic.
+    let heartbeatTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     func refreshDiagnostics() {
         var buf = [CChar](repeating: 0, count: 4096)
@@ -158,6 +165,10 @@ struct ContentView: View {
                     if gate2Running {
                         Text("Running \(gate2RunningLabel)… (\(lp_watchdog_seconds())s watchdog per command; a hung command reports a timeout instead of freezing)")
                             .font(.body)
+                        Text(heartbeatText())
+                            .font(.body.monospaced())
+                        Text("First step requests the executable region from StikDebug. If this screen freezes with the heartbeat stopped, universal.js is not servicing the request: force-quit LinuxPad, relaunch, re-request JIT, then run again.")
+                            .font(.body)
                     }
                     ForEach(gate2Commands) { cmd in
                         Button(cmd.label) { runGate2([cmd]) }
@@ -215,6 +226,7 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear { refreshDiagnostics() }
+        .onReceive(heartbeatTimer) { heartbeat = $0 }
     }
 
     @ViewBuilder
@@ -256,9 +268,22 @@ struct ContentView: View {
         }
     }
 
+    func heartbeatText() -> String {
+        guard let start = runStartedAt else { return "" }
+        let elapsed = Int(heartbeat.timeIntervalSince(start))
+        return "heartbeat: app alive, \(elapsed)s since run tapped"
+    }
+
     func runTest() {
         running = true
+        runStartedAt = Date()
+        heartbeat = Date()
         outcome = nil
+        // Let SwiftUI render the running state BEFORE any guest or
+        // acquisition work starts (v0.2.4 froze with buttons still
+        // blue: the background thread reached the TXM brk and the
+        // debugger stopped the process before the first render).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
         DispatchQueue.global(qos: .userInitiated).async {
             var o = RunOutcome()
             guard let elfPath = Bundle.main.path(forResource: "guest", ofType: "elf") else {
@@ -301,20 +326,25 @@ struct ContentView: View {
                 }
                 free(r.output); free(r.syscall_log)
             }
-            DispatchQueue.main.async { outcome = o; running = false; refreshDiagnostics() }
+            DispatchQueue.main.async { outcome = o; running = false; runStartedAt = nil; refreshDiagnostics() }
+        }
         }
     }
 
     func runGate2(_ commands: [Gate2Command]) {
         gate2Running = true
         gate2RunningLabel = commands.first?.label ?? ""
+        runStartedAt = Date()
+        heartbeat = Date()
         gate2Results = []
+        // Render-first delay, same reason as runTest above.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
         DispatchQueue.global(qos: .userInitiated).async {
             guard let rootfs = Bundle.main.path(forResource: "rootfs", ofType: nil) else {
                 DispatchQueue.main.async {
                     gate2Results = [Gate2Result(label: "rootfs",
                         error: "rootfs slice missing from app bundle.")]
-                    gate2Running = false; gate2RunningLabel = ""
+                    gate2Running = false; gate2RunningLabel = ""; runStartedAt = nil
                 }
                 return
             }
@@ -357,8 +387,10 @@ struct ContentView: View {
             DispatchQueue.main.async {
                 gate2Running = false
                 gate2RunningLabel = ""
+                runStartedAt = nil
                 refreshDiagnostics()
             }
+        }
         }
     }
 }
