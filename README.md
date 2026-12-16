@@ -207,3 +207,14 @@ glibc LGPL, etc.; see `rootfs/README.md`).
   auto-prepare, buttons disabled while preparing, acquisition
   serialized by mutex with an on-screen count, and commands never
   acquire/brk at tap time -- region not ready is a plain error.
+- v0.2.8: step-3 freeze audit (ls froze after region ready). Guest
+  runs on a GCD worker thread that may have SIGALRM blocked, so the
+  watchdog could pend forever; signals are now explicitly unblocked
+  on the guest thread and the watchdog re-sends once. Guest brk
+  sites (25 in libc+ld.so) are patched to a trap trampoline so a
+  glibc trap cannot stop the whole process via an attached
+  debugger. In-shim and in-fault-handler spin guards abort a
+  looping guest with a timeout report even if SIGALRM is lost.
+  Live guest status line (phase/elapsed/syscalls/last/faults/
+  watchdog) polls once a second in the UI. Host tests 156/156;
+  device verdict owed.

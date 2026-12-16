@@ -83,6 +83,9 @@ size_t lp_encode_dirent64(unsigned char *buf, size_t cap, uint64_t ino,
  * many seconds and reported as a plain timeout with breadcrumbs,
  * instead of freezing Run-all. */
 int lp_watchdog_seconds(void);
+/* Live guest status line (phase/elapsed/syscalls/last/faults),
+ * polled by UI heartbeat while a command runs (v0.2.8). */
+void lp_guest_status(char *buf, size_t len);
 /* Max consecutive repeats of one syscall number in the last run
  * (spin detection for timeout breadcrumbs). Host-testable. */
 long lp_syscall_repeat_max(void);
@@ -122,6 +125,14 @@ uint32_t lp_encode_b(uint64_t from, uint64_t to);
  * br x16; nop; .quad ret; .quad shim. Literals are 8-aligned (v0.1.1 put
  * them at +12/+20, unaligned). Returns bytes used (32). Host-testable. */
 #define LP_TRAMP_SZ 32u
+/* Guest brk patching (v0.2.8): brk #imm in guest text branches to a
+ * trap trampoline entering the shim, so a glibc trap/abort cannot
+ * stop the whole process via an attached debugger. */
+#define LP_TRAP_TRAMP_SZ 40u
+int lp_is_brk(uint32_t instr);
+int lp_build_trap_trampoline(unsigned char *stub, uint64_t site,
+                             uint64_t shim_addr);
+int lp_run_timed_out(double elapsed, long syscalls, long faults);
 int lp_build_trampoline(unsigned char *stub, uint64_t ret_addr,
                         uint64_t shim_addr);
 /* TPIDR_EL0 virtualization (v0.1.3): XNU does not preserve TPIDR_EL0

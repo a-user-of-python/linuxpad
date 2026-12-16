@@ -95,6 +95,7 @@ struct ContentView: View {
     @State private var prepareStatus: String = ""
     @State private var preparing = false
     @State private var tracedNow: Int32 = 0
+    @State private var guestStatus: String = ""
     @State private var prepareFailedThisAttach = false
     @Environment(\.scenePhase) private var scenePhase
     // 1s UI heartbeat while a run is active: if the seconds keep
@@ -181,7 +182,11 @@ struct ContentView: View {
                             .font(.body)
                         Text(heartbeatText())
                             .font(.body.monospaced())
-                        Text("First step requests the executable region from StikDebug. While StikDebug prepares it, the whole app is paused by the debugger (heartbeat stopped) — that is normal for a few seconds. If it stays frozen well past that, universal.js is not servicing: force-quit, relaunch, re-request JIT, run again.")
+                        if !guestStatus.isEmpty {
+                            Text(guestStatus)
+                                .font(.body.monospaced())
+                        }
+                        Text("If heartbeat + guest counters keep moving, the guest is working/spinning and the watchdog will report a timeout with breadcrumbs. If both stop, the whole process is stopped (debugger) — screenshot it.")
                             .font(.body)
                         if !tapLog.isEmpty {
                             Text(tapLog).font(.callout.monospaced())
@@ -253,6 +258,9 @@ struct ContentView: View {
         }
         .onReceive(heartbeatTimer) { now in
             heartbeat = now
+            var gbuf = [CChar](repeating: 0, count: 512)
+            lp_guest_status(&gbuf, gbuf.count)
+            guestStatus = String(cString: gbuf)
             // Live diagnostics once a second: P_TRACED and the
             // acquisition log stay current while a run is active.
             refreshDiagnostics()

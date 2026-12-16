@@ -615,6 +615,35 @@ int main(int argc, char **argv) {
                   "read stdin -> EOF immediately");
         }
     }
+    /* v0.2.8: guest brk patching + spin guard + live status. */
+    CHECK(lp_is_brk(0xd4200000u), "brk #0 detected");
+    CHECK(lp_is_brk(0xd4200020u), "brk #1 detected");
+    CHECK(lp_is_brk(0xd43f0000u), "brk #0xf00d detected");
+    CHECK(!lp_is_brk(LP_SVC_ENCODING), "svc is not brk");
+    CHECK(!lp_is_brk(0xd65f03c0u), "ret is not brk");
+    CHECK(!lp_is_brk(0x91000000u), "add is not brk");
+    {
+        unsigned char stub[64]; memset(stub, 0, sizeof stub);
+        int used = lp_build_trap_trampoline(stub, 0x1122334455667788ull,
+                                            0x99aabbccddeeff00ull);
+        uint32_t w0, w3; uint64_t site, shim;
+        memcpy(&w0, stub, 4); memcpy(&w3, stub + 12, 4);
+        memcpy(&site, stub + 24, 8); memcpy(&shim, stub + 32, 8);
+        CHECK(used == (int)LP_TRAP_TRAMP_SZ, "trap trampoline size");
+        CHECK(w0 == (0xd2820008u | (9998u << 5)), "trap trampoline mov x8,#9998");
+        CHECK(w3 == 0xd61f0200u, "trap trampoline br x16");
+        CHECK(site == 0x1122334455667788ull && shim == 0x99aabbccddeeff00ull,
+              "trap trampoline literals");
+    }
+    CHECK(!lp_run_timed_out(1.0, 100, 100), "spin guard: normal run ok");
+    CHECK(lp_run_timed_out(11.0, 0, 0), "spin guard: wall time");
+    CHECK(lp_run_timed_out(1.0, 5000000L, 0), "spin guard: syscall loop");
+    CHECK(lp_run_timed_out(1.0, 0, 30000000L), "spin guard: fault loop");
+    {
+        char st[512]; lp_guest_status(st, sizeof st);
+        CHECK(strstr(st, "phase=") && strstr(st, "syscalls="),
+              "live guest status string");
+    }
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
 }
