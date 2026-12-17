@@ -22,6 +22,9 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifndef __APPLE__
+#include <sys/sysmacros.h> /* major/minor/makedev (Darwin: sys/types.h) */
+#endif
 
 #ifdef __APPLE__
 #include <dlfcn.h>
@@ -50,10 +53,16 @@ static void lp_jit_write_protect(int enabled) {
 
 /* ---------- small dynamic string buffer ---------- */
 typedef struct { char *buf; size_t len, cap; } sbuf;
+#define LP_SBUF_CAP (1u << 20) /* captured output/log hard cap */
 static void sb_put(sbuf *s, const char *data, size_t n) {
+    if (s->len >= LP_SBUF_CAP) return; /* drop beyond cap, never grow */
+    if (n > LP_SBUF_CAP - s->len) n = LP_SBUF_CAP - s->len;
     if (s->len + n + 1 > s->cap) {
         size_t nc = (s->len + n + 1) * 2 + 256;
-        s->buf = realloc(s->buf, nc);
+        if (nc > LP_SBUF_CAP + 1) nc = LP_SBUF_CAP + 1;
+        char *nb = realloc(s->buf, nc);
+        if (!nb) return; /* keep old buffer; drop this chunk */
+        s->buf = nb;
         s->cap = nc;
     }
     memcpy(s->buf + s->len, data, n);
@@ -100,6 +109,11 @@ static volatile long g_last_a0, g_last_a1, g_last_a2;
 static volatile sig_atomic_t g_watchdog_fired;
 static volatile sig_atomic_t g_watchdog_done;
 static volatile sig_atomic_t g_watchdog_gen;
+static volatile sig_atomic_t g_watchdog_armed; /* thread created ok */
+/* Serializes guest runs against region prepare (v0.2.9): both mutate
+ * the same globals/region, so a tap during auto-prepare (or a second
+ * run tap) must refuse plainly via try-lock, never race. */
+static pthread_mutex_t g_run_mutex = PTHREAD_MUTEX_INITIALIZER;
 int lp_watchdog_seconds(void) { return LP_WATCHDOG_SECONDS; }
 /* v0.2.8 live guest status: v0.2.7 froze at step 3 (ls after region
  * ready) with no usable info. Phase + counters are updated by the
@@ -109,6 +123,15 @@ int lp_watchdog_seconds(void) { return LP_WATCHDOG_SECONDS; }
  * from a screenshot. */
 static volatile sig_atomic_t g_emulated_faults_fwd_decl;
 static uintptr_t g_last_fault_pc_fwd;
+static uint32_t g_last_fault_instr_fwd;
+/* Tentative definitions; the real ones live with the fault state
+ * below. Declared here so the shim trap path (earlier in the file)
+ * can record fault pc/instr instead of leaving stale breadcrumbs. */
+static uintptr_t g_last_fault_pc;
+static uintptr_t g_last_fault_addr;
+static uint32_t g_last_fault_instr;
+static volatile int g_traced_at_entry; /* P_TRACED at last guest entry */
+static int lp_debugger_traced(void);
 #define LP_TRAP_NR 9998
 static volatile int g_phase; /* 0 idle 1 smoke 2 loading 3 running 4 done */
 static volatile double g_run_start_mono;
@@ -179,11 +202,15 @@ void lp_guest_status(char *buf, size_t len) {
     double el = g_run_start_mono ? lp_mono_now() - g_run_start_mono : 0;
     snprintf(buf, len,
              "guest: phase=%s elapsed=%.0fs syscalls=%ld last=%ld "
-             "repeat=%ld emulated_faults=%d watchdog_fired=%d fault_pc=0x%lx",
+             "repeat=%ld emulated_faults=%d watchdog_fired=%d "
+             "watchdog_armed=%d traced=%d traced_at_entry=%d "
+             "fault_pc=0x%lx fault_instr=0x%08x",
              lp_phase_name(g_phase), el, (long)g_syscall_count,
              (long)g_last_syscall_nr, (long)g_repeat_count,
              (int)g_emulated_faults_fwd_decl, (int)g_watchdog_fired,
-             (unsigned long)g_last_fault_pc_fwd);
+             (int)g_watchdog_armed, lp_debugger_traced(),
+             (int)g_traced_at_entry,
+             (unsigned long)g_last_fault_pc_fwd, g_last_fault_instr_fwd);
 }
 static void lp_acquire_logf(const char *fmt, ...) {
     size_t used = strlen(g_acquire_log);
@@ -275,14 +302,29 @@ static int lp_debugger_traced(void) {
     if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0) return -1;
     return (kp.kp_proc.p_flag & LP_P_TRACED) ? 1 : 0;
 }
-/* SecTask entitlement query via dlsym (Security SPI; sideload workflow). */
+/* SecTask entitlement query via dlsym (Security SPI; sideload workflow).
+ * Results are cached (entitlements cannot change within a launch) and
+ * every CF object is released -- v0.2.8 leaked task/key/value on every
+ * diagnostics refresh. */
 static int lp_entitlement_bool(const char *name) {
     typedef void *(*create_fn)(void *);
     typedef void *(*copy_fn)(void *, const void *, void *);
     typedef const void *(*cfstr_fn)(void *, const char *, int);
+    typedef void (*cfrelease_fn)(const void *);
     static create_fn create; static copy_fn copyv; static cfstr_fn cfstr;
+    static cfrelease_fn cfrelease;
     static void *cf_true;
     static int looked;
+    static struct { char name[64]; int result; } cache[8];
+    static int cache_n;
+    static pthread_mutex_t cache_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&cache_mu);
+    for (int i = 0; i < cache_n; i++)
+        if (strcmp(cache[i].name, name) == 0) {
+            int r = cache[i].result;
+            pthread_mutex_unlock(&cache_mu);
+            return r;
+        }
     if (!looked) {
         looked = 1;
         void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
@@ -293,16 +335,34 @@ static int lp_entitlement_bool(const char *name) {
         }
         if (cf) {
             cfstr = (cfstr_fn)dlsym(cf, "CFStringCreateWithCString");
+            cfrelease = (cfrelease_fn)dlsym(cf, "CFRelease");
             void **t = (void **)dlsym(cf, "kCFBooleanTrue");
             if (t) cf_true = *t;
         }
     }
-    if (!create || !copyv || !cfstr) return -1;
-    void *task = create(NULL);
-    if (!task) return -1;
-    const void *key = cfstr(NULL, name, 0x08000100 /* kCFStringEncodingUTF8 */);
-    void *val = copyv(task, key, NULL);
-    int result = (val != NULL && val == cf_true) ? 1 : 0;
+    int result = -1;
+    if (create && copyv && cfstr) {
+        void *task = create(NULL);
+        if (task) {
+            const void *key = cfstr(NULL, name,
+                                    0x08000100 /* kCFStringEncodingUTF8 */);
+            if (key) {
+                void *val = copyv(task, key, NULL);
+                result = (val != NULL && val == cf_true) ? 1 : 0;
+                if (cfrelease) {
+                    if (val) cfrelease(val);
+                    cfrelease(key);
+                }
+            }
+            if (cfrelease) cfrelease(task);
+        }
+    }
+    if (cache_n < 8) {
+        snprintf(cache[cache_n].name, sizeof cache[0].name, "%s", name);
+        cache[cache_n].result = result;
+        cache_n++;
+    }
+    pthread_mutex_unlock(&cache_mu);
     return result;
 }
 #else
@@ -323,6 +383,21 @@ static const char *lp_method_name(enum lp_method m) {
 }
 
 void lp_jit_diagnostics(char *buf, size_t len) {
+    /* Snapshot region/acquire state under the acquire mutex: the
+     * prepare thread rewrites g_acquire_log/g_rx/g_method while a
+     * diagnostics refresh could read them torn (v0.2.9). Formatting
+     * and entitlement queries happen after unlocking. */
+    char log_snap[sizeof g_acquire_log];
+    enum lp_method method_snap;
+    size_t region_snap;
+    int count_snap, ready_snap;
+    pthread_mutex_lock(&g_acquire_mutex);
+    snprintf(log_snap, sizeof log_snap, "%s", g_acquire_log);
+    method_snap = g_method;
+    region_snap = g_region_sz;
+    count_snap = g_acquire_count;
+    ready_snap = (g_rx && g_region_sz >= LP_REGION_NEED);
+    pthread_mutex_unlock(&g_acquire_mutex);
     uint32_t cs = lp_cs_status();
     int gta = lp_entitlement_bool("get-task-allow");
     int aj = lp_entitlement_bool("com.apple.security.cs.allow-jit");
@@ -351,9 +426,9 @@ void lp_jit_diagnostics(char *buf, size_t len) {
         gta < 0 ? "unknown" : gta ? "yes" : "NO",
         aj < 0 ? "unknown" : aj ? "yes" : "no",
         dc < 0 ? "unknown" : dc ? "yes" : "no",
-        lp_method_name(g_method), g_region_sz,
-        (g_rx && g_region_sz >= LP_REGION_NEED) ? "yes" : "no",
-        g_acquire_count, g_acquire_log);
+        lp_method_name(method_snap), region_snap,
+        ready_snap ? "yes" : "no",
+        count_snap, log_snap);
 }
 
 
@@ -771,22 +846,34 @@ size_t lp_encode_dirent64(unsigned char *buf, size_t cap, uint64_t ino,
 /* Fill a Linux aarch64 struct stat (128 bytes) from a host stat.
  * uid/gid are reported as 1000/1000 to match /etc/passwd in the slice,
  * regardless of the host sandbox uid. */
+/* Encode a host dev_t as a Linux dev_t (major/minor repacked into
+ * the Linux bit layout; host and Linux encodings differ). */
+static uint64_t lp_linux_dev(dev_t d) {
+    uint64_t maj = (uint64_t)major(d), min = (uint64_t)minor(d);
+    return ((maj & 0xfffu) << 8) | (min & 0xffu) |
+           ((min & ~0xffull) << 12) | ((maj & ~0xfffu) << 32);
+}
 static void lp_fill_stat(unsigned char *st, const struct stat *hst) {
     memset(st, 0, 128);
+    uint64_t dev = lp_linux_dev(hst->st_dev);
     uint64_t ino = (uint64_t)hst->st_ino;
     uint32_t mode = (uint32_t)hst->st_mode;
     uint32_t nlink = (uint32_t)hst->st_nlink;
     uint32_t uid = 1000, gid = 1000;
-    uint64_t rdev = (uint64_t)hst->st_rdev;
+    uint64_t rdev = lp_linux_dev(hst->st_rdev);
     int64_t size = (int64_t)hst->st_size;
     int64_t blksize = 4096;
     int64_t blocks = (int64_t)hst->st_blocks;
+    /* aarch64 struct stat: dev0 ino8 mode16 nlink20 uid24 gid28
+     * rdev32 pad40 size48 blksize56 blocks64 atime72 mtime88
+     * ctime104. v0.2.8 wrote rdev at 40 (the pad) and no st_dev. */
+    memcpy(st + 0, &dev, 8);
     memcpy(st + 8, &ino, 8);
     memcpy(st + 16, &mode, 4);
     memcpy(st + 20, &nlink, 4);
     memcpy(st + 24, &uid, 4);
     memcpy(st + 28, &gid, 4);
-    memcpy(st + 40, &rdev, 8);
+    memcpy(st + 32, &rdev, 8);
     memcpy(st + 48, &size, 8);
     memcpy(st + 56, &blksize, 8);
     memcpy(st + 64, &blocks, 8);
@@ -830,36 +917,76 @@ static void lp_fill_statx(unsigned char *sx, const struct stat *hst) {
     memcpy(sx + 32, &ino, 8);
     memcpy(sx + 40, &size, 8);
     memcpy(sx + 48, &blocks, 8);
-    /* timestamps at 64/80/96: sec(8) nsec(4) pad(4) each */
+    /* statx timestamps: atime64 btime80 ctime96 mtime112, each
+     * sec(8) nsec(4) pad(4). v0.2.8 packed atime/mtime/ctime at
+     * 64/80/96, so mtime landed in btime and ctime in ctime while
+     * the real mtime slot stayed zero. btime is left zero: host
+     * stat has no birth time here and STATX_BASIC_STATS (0x7ff)
+     * does not claim STATX_BTIME (0x800). */
 #ifdef __APPLE__
-    int64_t ts[3] = { (int64_t)hst->st_atimespec.tv_sec,
-                      (int64_t)hst->st_mtimespec.tv_sec,
-                      (int64_t)hst->st_ctimespec.tv_sec };
-    int32_t tn[3] = { (int32_t)hst->st_atimespec.tv_nsec,
-                      (int32_t)hst->st_mtimespec.tv_nsec,
-                      (int32_t)hst->st_ctimespec.tv_nsec };
+    int64_t at_s = (int64_t)hst->st_atimespec.tv_sec;
+    int32_t at_n = (int32_t)hst->st_atimespec.tv_nsec;
+    int64_t ct_s = (int64_t)hst->st_ctimespec.tv_sec;
+    int32_t ct_n = (int32_t)hst->st_ctimespec.tv_nsec;
+    int64_t mt_s = (int64_t)hst->st_mtimespec.tv_sec;
+    int32_t mt_n = (int32_t)hst->st_mtimespec.tv_nsec;
 #else
-    int64_t ts[3] = { (int64_t)hst->st_atim.tv_sec,
-                      (int64_t)hst->st_mtim.tv_sec,
-                      (int64_t)hst->st_ctim.tv_sec };
-    int32_t tn[3] = { (int32_t)hst->st_atim.tv_nsec,
-                      (int32_t)hst->st_mtim.tv_nsec,
-                      (int32_t)hst->st_ctim.tv_nsec };
+    int64_t at_s = (int64_t)hst->st_atim.tv_sec;
+    int32_t at_n = (int32_t)hst->st_atim.tv_nsec;
+    int64_t ct_s = (int64_t)hst->st_ctim.tv_sec;
+    int32_t ct_n = (int32_t)hst->st_ctim.tv_nsec;
+    int64_t mt_s = (int64_t)hst->st_mtim.tv_sec;
+    int32_t mt_n = (int32_t)hst->st_mtim.tv_nsec;
 #endif
-    for (int i = 0; i < 3; i++) {
-        memcpy(sx + 64 + i * 16, &ts[i], 8);
-        memcpy(sx + 72 + i * 16, &tn[i], 4);
-    }
-    uint32_t rdev_major = 0, rdev_minor = 0;
+    memcpy(sx + 64, &at_s, 8);  memcpy(sx + 72, &at_n, 4);
+    memcpy(sx + 96, &ct_s, 8);  memcpy(sx + 104, &ct_n, 4);
+    memcpy(sx + 112, &mt_s, 8); memcpy(sx + 120, &mt_n, 4);
+    uint32_t rdev_major = (uint32_t)major(hst->st_rdev);
+    uint32_t rdev_minor = (uint32_t)minor(hst->st_rdev);
+    uint32_t dev_major = (uint32_t)major(hst->st_dev);
+    uint32_t dev_minor = (uint32_t)minor(hst->st_dev);
     memcpy(sx + 128, &rdev_major, 4);
     memcpy(sx + 132, &rdev_minor, 4);
+    memcpy(sx + 136, &dev_major, 4);
+    memcpy(sx + 140, &dev_minor, 4);
 }
 
-/* Reset fd table to stdio-only, closing any host objects. */
+/* Entries dup'ed from one another share one FILE/DIR object. The sharing
+ * count is derived by scanning the table (refcount mirrors it), so
+ * close/dup/reset can never disagree about when the underlying
+ * object dies -- v0.2.8 kept a private refcount copy per entry, so
+ * close() decremented a copy, left the fd open, and reset could
+ * fclose the same FILE twice. */
+static int lp_fd_shares(const lp_fd *a, const lp_fd *b) {
+    if (a->kind != b->kind) return 0;
+    if (a->kind == LP_FD_FILE) return a->f && a->f == b->f;
+    if (a->kind == LP_FD_DIR) return a->d && a->d == b->d;
+    return 0;
+}
+static int lp_fd_share_count(const lp_fd *e) {
+    int n = 0;
+    for (int i = 0; i < LP_MAX_FD; i++)
+        if (lp_fd_shares(e, &g_fds[i])) n++;
+    return n;
+}
+static void lp_fd_sync_refcounts(lp_fd *e) {
+    int n = lp_fd_share_count(e);
+    for (int i = 0; i < LP_MAX_FD; i++)
+        if (lp_fd_shares(e, &g_fds[i])) g_fds[i].refcount = n;
+}
+
+/* Reset fd table to stdio-only, closing each host object once. */
 static void lp_fds_reset(void) {
     for (int i = 0; i < LP_MAX_FD; i++) {
-        if (g_fds[i].kind == LP_FD_FILE && g_fds[i].f) fclose(g_fds[i].f);
-        if (g_fds[i].kind == LP_FD_DIR && g_fds[i].d) closedir(g_fds[i].d);
+        int seen = 0;
+        for (int j = 0; j < i; j++)
+            if (lp_fd_shares(&g_fds[i], &g_fds[j])) seen = 1;
+        if (!seen) {
+            if (g_fds[i].kind == LP_FD_FILE && g_fds[i].f)
+                fclose(g_fds[i].f);
+            if (g_fds[i].kind == LP_FD_DIR && g_fds[i].d)
+                closedir(g_fds[i].d);
+        }
         memset(&g_fds[i], 0, sizeof g_fds[i]);
     }
     for (int i = 0; i < 3; i++) {
@@ -875,16 +1002,99 @@ static lp_fd *lp_fd_get(long fd) {
 }
 
 static int lp_fd_alloc(void) {
-    for (int i = 3; i < LP_MAX_FD; i++)
+    /* Lowest free slot, stdio included: after close(1) Linux hands
+     * fd 1 to the next open/dup. Reset restores 0/1/2 as stdio, so
+     * in the normal case this still returns >=3. */
+    for (int i = 0; i < LP_MAX_FD; i++)
         if (g_fds[i].kind == LP_FD_FREE) return i;
     return -1;
 }
+static int lp_fd_alloc_min(long min_fd) {
+    if (min_fd < 0) min_fd = 0;
+    for (long i = min_fd; i < LP_MAX_FD; i++)
+        if (g_fds[i].kind == LP_FD_FREE) return (int)i;
+    return -1;
+}
 
+/* Close one entry: the underlying FILE/DIR object dies only when this was
+ * the last entry sharing it. The entry itself is always cleared, so
+ * the fd number is immediately reusable (Linux close semantics). */
 static void lp_fd_close_entry(lp_fd *e) {
-    if (--e->refcount > 0) return;
-    if (e->kind == LP_FD_FILE && e->f) fclose(e->f);
-    if (e->kind == LP_FD_DIR && e->d) closedir(e->d);
+    lp_fd copy = *e;
+    int last = lp_fd_share_count(e) <= 1;
     memset(e, 0, sizeof *e);
+    if (last) {
+        if (copy.kind == LP_FD_FILE && copy.f) fclose(copy.f);
+        if (copy.kind == LP_FD_DIR && copy.d) closedir(copy.d);
+    } else {
+        lp_fd_sync_refcounts(&copy);
+    }
+}
+
+/* dup core shared by dup/dup3/fcntl(F_DUPFD*): target >=0 is dup3's
+ * exact slot (closed first if occupied), target <0 allocates the
+ * lowest free slot >= min_fd. Returns new fd or -1 (errno set). */
+static int lp_dup_fd(long oldfd, long target, long min_fd) {
+    lp_fd *e = lp_fd_get(oldfd);
+    if (!e) { errno = EBADF; return -1; }
+    if (target >= 0) {
+        if (target >= LP_MAX_FD) { errno = EBADF; return -1; }
+        if (target == oldfd) return (int)target;
+    } else {
+        target = lp_fd_alloc_min(min_fd);
+        if (target < 0) { errno = EMFILE; return -1; }
+    }
+    if (g_fds[target].kind != LP_FD_FREE)
+        lp_fd_close_entry(&g_fds[target]);
+    /* e may share its underlying with the just-closed target; the
+     * source entry itself is untouched, so the copy is still valid. */
+    g_fds[target] = *e;
+    lp_fd_sync_refcounts(&g_fds[target]);
+    if (g_fds[target].kind != LP_FD_FILE &&
+        g_fds[target].kind != LP_FD_DIR)
+        g_fds[target].refcount = 1;
+    return (int)target;
+}
+
+/* Synthetic stat for stdio/dev fds and known /dev paths. */
+static void lp_synth_dev_stat(int kind, struct stat *hst) {
+    memset(hst, 0, sizeof *hst);
+    hst->st_mode = S_IFCHR | 0666;
+    hst->st_nlink = 1;
+    hst->st_dev = makedev(0, 5);
+    switch (kind) {
+    case LP_FD_DEVNULL: hst->st_rdev = makedev(1, 3); break;
+    case LP_FD_DEVZERO: hst->st_rdev = makedev(1, 5); break;
+    case LP_FD_DEVURANDOM: hst->st_rdev = makedev(1, 9); break;
+    default: hst->st_rdev = makedev(5, 1); break; /* console/stdio */
+    }
+}
+static int lp_synth_dev_path_stat(const char *norm, struct stat *hst) {
+    if (strcmp(norm, "/dev/null") == 0)
+        lp_synth_dev_stat(LP_FD_DEVNULL, hst);
+    else if (strcmp(norm, "/dev/zero") == 0)
+        lp_synth_dev_stat(LP_FD_DEVZERO, hst);
+    else if (strcmp(norm, "/dev/urandom") == 0 ||
+             strcmp(norm, "/dev/random") == 0)
+        lp_synth_dev_stat(LP_FD_DEVURANDOM, hst);
+    else return 0;
+    return 1;
+}
+/* stat an open fd entry (AT_EMPTY_PATH / fstat / statx share this):
+ * FILE and DIR resolve to the real object, stdio/dev to a synthetic
+ * char device. Returns 0 or -1 with errno set. */
+static int lp_stat_fd_entry(lp_fd *e, struct stat *hst) {
+    if (e->kind == LP_FD_FILE) return fstat(fileno(e->f), hst);
+    if (e->kind == LP_FD_DIR) {
+        char host[1200];
+        if (lp_vfs_translate(e->guest_path, host, sizeof host) != 0) {
+            errno = ENOENT;
+            return -1;
+        }
+        return stat(host, hst);
+    }
+    lp_synth_dev_stat(e->kind, hst);
+    return 0;
 }
 
 /* ---------- syscall shim ---------- */
@@ -1030,6 +1240,7 @@ static long lp_linux_errno(int e) {
 #define L_MAP_PRIVATE   0x02
 #define L_MAP_FIXED     0x10
 #define L_MAP_ANONYMOUS 0x20
+#define L_MAP_FIXED_NOREPLACE 0x100000
 #define L_PROT_READ  1
 #define L_PROT_WRITE 2
 #define L_PROT_EXEC  4
@@ -1040,11 +1251,43 @@ static int lp_in_region(uintptr_t addr, size_t len);
 static void lp_host_map_track(uintptr_t addr, size_t len);
 
 static int lp_host_map_known(uintptr_t addr);
+static void lp_host_map_untrack(uintptr_t addr, size_t len);
+
+/* Resolve an *at() path: absolute or AT_FDCWD resolves against the
+ * guest cwd; otherwise relative to the dirfd's guest_path (v0.2.8
+ * returned -ENOSYS for any real dirfd, breaking coreutils that open
+ * relative to a directory fd). Writes the normalized absolute guest
+ * path to norm; returns 0 or a negative Linux errno. */
+static long lp_resolve_at(long dirfd, const char *path,
+                          char *norm, size_t normlen) {
+    if (!path || !path[0]) return -L_ENOENT;
+    if (path[0] == '/' || dirfd == L_AT_FDCWD) {
+        if (lp_vfs_normalize(path, norm, normlen) != 0)
+            return -L_ENAMETOOLONG;
+        return 0;
+    }
+    lp_fd *e = lp_fd_get(dirfd);
+    if (!e) return -L_EBADF;
+    if (e->kind != LP_FD_DIR) return -L_ENOTDIR;
+    char combined[1024];
+    snprintf(combined, sizeof combined, "%s/%s", e->guest_path, path);
+    if (lp_vfs_normalize(combined, norm, normlen) != 0)
+        return -L_ENAMETOOLONG;
+    return 0;
+}
 
 long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     if (nr == LP_TRAP_NR) {
-        /* Patched guest brk (see lp_build_trap_trampoline). */
+        /* Patched guest brk (see lp_build_trap_trampoline):
+         * a0 = brk site VA, a1 = original brk instruction word.
+         * Record fault pc/instr so breadcrumbs name the trap site
+         * instead of whatever stale fault preceded it. */
+        g_last_fault_pc = (uintptr_t)a0;
         g_last_fault_pc_fwd = (uintptr_t)a0;
+        g_last_fault_addr = (uintptr_t)a0;
+        g_last_fault_instr = (uint32_t)a1;
+        g_last_fault_instr_fwd = (uint32_t)a1;
+        g_last_syscall_nr = nr;
         g_guest_signal = SIGTRAP;
         siglongjmp(g_exit_jmp, 3);
     }
@@ -1166,16 +1409,14 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         break;
     }
     case SYS_openat: {
-        /* a0=dirfd (only AT_FDCWD supported), a1=path, a2=flags */
+        /* a0=dirfd, a1=path, a2=flags */
         const char *path = (const char *)(uintptr_t)a1;
         long flags = a2;
-        if (a0 != L_AT_FDCWD) { ret = -L_ENOSYS; break; }
+        char norm[1024];
+        ret = lp_resolve_at(a0, path, norm, sizeof norm);
+        if (ret != 0) break;
         int fd = lp_fd_alloc();
         if (fd < 0) { ret = -L_EMFILE; break; }
-        char norm[1024];
-        if (lp_vfs_normalize(path, norm, sizeof norm) != 0) {
-            ret = -L_ENAMETOOLONG; break;
-        }
         lp_fd *e = &g_fds[fd];
         memset(e, 0, sizeof *e);
         e->refcount = 1;
@@ -1194,7 +1435,7 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
                 ret = -L_EROFS; break;
             }
             char host[1200];
-            if (lp_vfs_translate(path, host, sizeof host) != 0) {
+            if (lp_vfs_translate(norm, host, sizeof host) != 0) {
                 ret = -L_ENOENT; break;
             }
             struct stat hst;
@@ -1222,28 +1463,25 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     }
     case SYS_dup:
     case SYS_dup3: {
-        lp_fd *e = lp_fd_get(a0);
-        if (!e) { ret = -L_EBADF; break; }
-        long want = (nr == SYS_dup3) ? a1 : -1;
-        int fd = (want >= 0 && want < LP_MAX_FD) ? (int)want : lp_fd_alloc();
-        if (fd < 0) { ret = -L_EMFILE; break; }
-        if (g_fds[fd].kind != LP_FD_FREE && fd != (int)a0)
-            lp_fd_close_entry(&g_fds[fd]);
-        g_fds[fd] = *e;
-        g_fds[fd].refcount = e->refcount + 1;
-        e->refcount++;
-        ret = fd;
+        int fd = lp_dup_fd(a0, nr == SYS_dup3 ? a1 : -1, 0);
+        ret = fd < 0 ? lp_linux_errno(errno) : fd;
         break;
     }
     case SYS_fcntl: {
         lp_fd *e = lp_fd_get(a0);
         if (!e) { ret = -L_EBADF; break; }
-        /* F_GETFD=1, F_SETFD=2, F_GETFL=3, F_SETFL=4, F_DUPFD=0 */
-        if (a1 == 3) ret = 0;            /* O_RDONLY */
-        else if (a1 == 0) {              /* F_DUPFD */
-            ret = lp_shim(a0, 0, 0, 0, 0, 0, SYS_dup);
-            g_syscall_count--;           /* don't double-count inner call */
-        } else ret = 0;
+        /* F_DUPFD=0 F_GETFD=1 F_SETFD=2 F_GETFL=3 F_SETFL=4
+         * F_DUPFD_CLOEXEC=1030. Unknown commands are -EINVAL, never
+         * faked success (v0.2.8 returned 0 for everything). */
+        if (a1 == 0 || a1 == 1030) {
+            if (a2 < 0 || a2 >= LP_MAX_FD) { ret = -L_EINVAL; break; }
+            int fd = lp_dup_fd(a0, -1, a2);
+            ret = fd < 0 ? lp_linux_errno(errno) : fd;
+        } else if (a1 == 1) ret = 0;     /* FD_CLOEXEC clear */
+        else if (a1 == 2) ret = 0;       /* F_SETFD: accepted, no exec */
+        else if (a1 == 3) ret = 0;       /* O_RDONLY */
+        else if (a1 == 4) ret = 0;       /* F_SETFL: no status flags */
+        else ret = -L_EINVAL;
         break;
     }
     case SYS_getdents64: {
@@ -1283,38 +1521,21 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         if ((a3 & L_AT_EMPTY_PATH) && path[0] == 0) {
             lp_fd *e = lp_fd_get(a0);
             if (!e) { ret = -L_EBADF; break; }
-            if (e->kind == LP_FD_FILE) {
-                if (fstat(fileno(e->f), &hst) != 0) {
-                    ret = lp_linux_errno(errno); break;
-                }
-            } else if (e->kind == LP_FD_DIR) {
-                if (lp_vfs_translate(e->guest_path, host, sizeof host) != 0 ||
-                    stat(host, &hst) != 0) {
-                    ret = lp_linux_errno(errno); break;
-                }
-            } else {
-                memset(&hst, 0, sizeof hst);
-                hst.st_mode = S_IFCHR | 0600;
-                hst.st_nlink = 1;
+            if (lp_stat_fd_entry(e, &hst) != 0) {
+                ret = lp_linux_errno(errno); break;
             }
         } else {
-            if (a0 != L_AT_FDCWD) { ret = -L_ENOSYS; break; }
             char norm[1024];
-            if (lp_vfs_normalize(path, norm, sizeof norm) != 0) {
-                ret = -L_ENAMETOOLONG; break;
-            }
-            if (strncmp(norm, "/dev/", 5) == 0 ||
-                strncmp(norm, "/proc/", 6) == 0 ||
-                strncmp(norm, "/sys/", 5) == 0) {
-                if (strcmp(norm, "/dev/null") == 0 ||
-                    strcmp(norm, "/dev/zero") == 0 ||
-                    strcmp(norm, "/dev/urandom") == 0) {
-                    memset(&hst, 0, sizeof hst);
-                    hst.st_mode = S_IFCHR | 0666;
-                    hst.st_nlink = 1;
-                } else { ret = -L_ENOENT; break; }
+            ret = lp_resolve_at(a0, path, norm, sizeof norm);
+            if (ret != 0) break;
+            if (lp_synth_dev_path_stat(norm, &hst)) {
+                /* known /dev node: synthetic char device */
+            } else if (strncmp(norm, "/dev/", 5) == 0 ||
+                       strncmp(norm, "/proc/", 6) == 0 ||
+                       strncmp(norm, "/sys/", 5) == 0) {
+                ret = -L_ENOENT; break;
             } else {
-                if (lp_vfs_translate(path, host, sizeof host) != 0) {
+                if (lp_vfs_translate(norm, host, sizeof host) != 0) {
                     ret = -L_ENOENT; break;
                 }
                 int rc = (a3 & L_AT_SYMLINK_NOFOLLOW)
@@ -1330,20 +1551,8 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         lp_fd *e = lp_fd_get(a0);
         if (!e) { ret = -L_EBADF; break; }
         struct stat hst;
-        memset(&hst, 0, sizeof hst);
-        if (e->kind == LP_FD_FILE) {
-            if (fstat(fileno(e->f), &hst) != 0) {
-                ret = lp_linux_errno(errno); break;
-            }
-        } else if (e->kind == LP_FD_DIR) {
-            char host[1200];
-            if (lp_vfs_translate(e->guest_path, host, sizeof host) != 0 ||
-                stat(host, &hst) != 0) {
-                ret = lp_linux_errno(errno); break;
-            }
-        } else {
-            hst.st_mode = S_IFCHR | 0600;
-            hst.st_nlink = 1;
+        if (lp_stat_fd_entry(e, &hst) != 0) {
+            ret = lp_linux_errno(errno); break;
         }
         lp_fill_stat((unsigned char *)(uintptr_t)a1, &hst);
         ret = 0;
@@ -1355,19 +1564,31 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         struct stat hst;
         char host[1200];
         if ((a2 & L_AT_EMPTY_PATH) && path[0] == 0) {
+            /* Any open fd kind (DIR/STDIO/DEV included; v0.2.8
+             * refused everything but FILE with -EBADF). */
             lp_fd *e = lp_fd_get(a0);
-            if (!e || e->kind != LP_FD_FILE) { ret = -L_EBADF; break; }
-            if (fstat(fileno(e->f), &hst) != 0) {
+            if (!e) { ret = -L_EBADF; break; }
+            if (lp_stat_fd_entry(e, &hst) != 0) {
                 ret = lp_linux_errno(errno); break;
             }
         } else {
-            if (a0 != L_AT_FDCWD) { ret = -L_ENOSYS; break; }
-            if (lp_vfs_translate(path, host, sizeof host) != 0) {
+            char norm[1024];
+            ret = lp_resolve_at(a0, path, norm, sizeof norm);
+            if (ret != 0) break;
+            if (lp_synth_dev_path_stat(norm, &hst)) {
+                /* known /dev node */
+            } else if (strncmp(norm, "/dev/", 5) == 0 ||
+                       strncmp(norm, "/proc/", 6) == 0 ||
+                       strncmp(norm, "/sys/", 5) == 0) {
                 ret = -L_ENOENT; break;
+            } else {
+                if (lp_vfs_translate(norm, host, sizeof host) != 0) {
+                    ret = -L_ENOENT; break;
+                }
+                int rc = (a2 & L_AT_SYMLINK_NOFOLLOW) ? lstat(host, &hst)
+                                                      : stat(host, &hst);
+                if (rc != 0) { ret = lp_linux_errno(errno); break; }
             }
-            int rc = (a2 & L_AT_SYMLINK_NOFOLLOW) ? lstat(host, &hst)
-                                                  : stat(host, &hst);
-            if (rc != 0) { ret = lp_linux_errno(errno); break; }
         }
         lp_fill_statx((unsigned char *)(uintptr_t)a4, &hst);
         ret = 0;
@@ -1375,9 +1596,18 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     }
     case SYS_faccessat: {
         const char *path = (const char *)(uintptr_t)a1;
-        if (a0 != L_AT_FDCWD) { ret = -L_ENOSYS; break; }
+        if ((a3 & L_AT_EMPTY_PATH) && path[0] == 0) {
+            ret = lp_fd_get(a0) ? 0 : -L_EBADF;
+            break;
+        }
+        char norm[1024];
+        ret = lp_resolve_at(a0, path, norm, sizeof norm);
+        if (ret != 0) break;
+        if (lp_synth_dev_path_stat(norm, &(struct stat){0})) {
+            ret = 0; break;
+        }
         char host[1200];
-        if (lp_vfs_translate(path, host, sizeof host) != 0) {
+        if (lp_vfs_translate(norm, host, sizeof host) != 0) {
             ret = -L_ENOENT; break;
         }
         /* Linux F_OK=0 X_OK=1 W_OK=2 R_OK=4 match POSIX values. */
@@ -1388,9 +1618,8 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     case SYS_readlinkat: {
         const char *path = (const char *)(uintptr_t)a1;
         char norm[1024];
-        if (lp_vfs_normalize(path, norm, sizeof norm) != 0) {
-            ret = -L_ENAMETOOLONG; break;
-        }
+        ret = lp_resolve_at(a0, path, norm, sizeof norm);
+        if (ret != 0) break;
         if (strcmp(norm, "/proc/self/exe") == 0) {
             size_t l = strlen(g_guest_exe);
             if (l > (size_t)a3) l = (size_t)a3;
@@ -1399,7 +1628,7 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
             break;
         }
         char host[1200];
-        if (lp_vfs_translate(path, host, sizeof host) != 0) {
+        if (lp_vfs_translate(norm, host, sizeof host) != 0) {
             ret = -L_ENOENT; break;
         }
         ssize_t n = readlink(host, (char *)(uintptr_t)a2, (size_t)a3);
@@ -1528,6 +1757,13 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         size_t alen = (len + 16383) & ~(size_t)16383;
         int is_fixed = (flags & L_MAP_FIXED) != 0;
         int is_anon = (flags & L_MAP_ANONYMOUS) != 0;
+        if ((flags & L_MAP_FIXED_NOREPLACE) && addr &&
+            (lp_in_region(addr, 1) || lp_host_map_known(addr))) {
+            /* NOREPLACE over an occupied range is -EEXIST, never a
+             * silent replace (glibc reservations rely on this). An
+             * unoccupied hint falls through to normal allocation. */
+            ret = -L_EEXIST; break;
+        }
         lp_fd *e = is_anon ? NULL : lp_fd_get(a4);
         if (!is_anon && (!e || e->kind != LP_FD_FILE)) {
             ret = -L_EBADF; break;
@@ -1558,10 +1794,13 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
                 ssize_t n = pread(fileno(e->f), rw, len, (off_t)a5);
                 (void)n;
             }
-            if (prot & L_PROT_EXEC)
-                lp_patch_range(addr, rw, len);
+            int patch_rc = (prot & L_PROT_EXEC)
+                               ? lp_patch_range(addr, rw, len) : 0;
             lp_region_write_end(addr, alen);
-            ret = (long)addr;
+            /* Patch failure (trampoline area exhausted) must fail
+             * the mmap: returning the address would hand ld.so
+             * unpatched svc/brk sites that trap to the debugger. */
+            ret = patch_rc != 0 ? -L_ENOMEM : (long)addr;
             break;
         }
         if ((prot & L_PROT_EXEC) || (is_anon && prot == 0 && len <= (8u << 20))) {
@@ -1578,10 +1817,10 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
                 ssize_t n = pread(fileno(e->f), rw, len, (off_t)a5);
                 (void)n;
             }
-            if (prot & L_PROT_EXEC)
-                lp_patch_range(base, rw, len);
+            int patch_rc = (prot & L_PROT_EXEC)
+                               ? lp_patch_range(base, rw, len) : 0;
             lp_region_write_end(base, alen);
-            ret = (long)base;
+            ret = patch_rc != 0 ? -L_ENOMEM : (long)base;
             break;
         }
         /* Plain data mapping: host memory, writable, atomics work. */
@@ -1609,6 +1848,7 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
             ret = 0; /* arena: reclaimed at per-command reset */
         } else if (lp_host_map_known(addr)) {
             ret = munmap((void *)addr, len) == 0 ? 0 : -L_EINVAL;
+            if (ret == 0) lp_host_map_untrack(addr, len);
         } else {
             ret = 0; /* unknown range: never unmap host memory blindly */
         }
@@ -1666,21 +1906,61 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         break;
     }
     case SYS_futex: {
-        /* Single-threaded guest: WAIT with a mismatched value is
-         * -EAGAIN (correct); WAIT with a matching value would block
-         * forever in real Linux too, so report -ETIMEDOUT instead of
-         * hanging the app. WAKE/REQUEUE wake nobody: 0. */
+        /* Single-threaded guest, but a matching WAIT must still
+         * sleep boundedly instead of returning instantly: an
+         * instant -ETIMEDOUT/-EAGAIN turns glibc retry loops into
+         * a hot spin that only the watchdog ends. Timed waits sleep
+         * in slices of min(remaining, 50ms), rechecking the futex
+         * word each slice (value changed => woken, 0; deadline
+         * reached => -ETIMEDOUT), with total sleep capped at 2s
+         * like nanosleep so a huge timeout cannot park the guest
+         * past the watchdog. Untimed waits sleep ~10ms, recheck,
+         * then -EAGAIN so the caller retries at a bounded rate.
+         * WAKE/REQUEUE wake nobody: 0. */
         int op = (int)a1 & 0x7f; /* strip FUTEX_PRIVATE/CLOCK flags */
-        if (op == 0 || op == 9) { /* FUTEX_WAIT / FUTEX_WAIT_BITSET:
-                                   * glibc timed waits use BITSET; it
-                                   * was -ENOSYS, which some glibc paths
-                                   * retry instead of failing. */
+        if (!a0) { ret = -L_EFAULT; break; } /* NULL futex word */
+        if (op == 0 || op == 9) { /* FUTEX_WAIT / FUTEX_WAIT_BITSET */
             uint32_t val;
             memcpy(&val, (const void *)(uintptr_t)a0, 4);
-            ret = (val != (uint32_t)a2) ? -L_EAGAIN : -L_ETIMEDOUT;
-        } else if (op == 1 || op == 3 || op == 4 || op == 10) {
-            ret = 0;              /* WAKE / REQUEUE / CMP_REQUEUE /
-                                     WAKE_BITSET */
+            if (val != (uint32_t)a2) { ret = -L_EAGAIN; break; }
+            if (!a3) { /* untimed */
+                struct timespec ts = { 0, 10 * 1000 * 1000 };
+                nanosleep(&ts, NULL);
+                memcpy(&val, (const void *)(uintptr_t)a0, 4);
+                ret = (val != (uint32_t)a2) ? 0 : -L_EAGAIN;
+                break;
+            }
+            const long *to = (const long *)(uintptr_t)a3;
+            double remaining = (double)to[0] + (double)to[1] / 1e9;
+            if (op == 9) { /* BITSET timeout is absolute */
+                struct timespec now;
+                clock_gettime((a1 & 0x100) ? CLOCK_REALTIME
+                                           : CLOCK_MONOTONIC, &now);
+                remaining -= (double)now.tv_sec +
+                             (double)now.tv_nsec / 1e9;
+            }
+            if (remaining <= 0) { ret = -L_ETIMEDOUT; break; }
+            double slept = 0;
+            ret = -L_EAGAIN; /* total-cap exit: spurious, retry */
+            while (remaining > 0 && slept < 2.0) {
+                double slice = remaining < 0.05 ? remaining : 0.05;
+                if (slice > 2.0 - slept) slice = 2.0 - slept;
+                struct timespec ts = {
+                    (time_t)slice,
+                    (long)((slice - (double)(time_t)slice) * 1e9) };
+                nanosleep(&ts, NULL);
+                slept += slice;
+                remaining -= slice;
+                memcpy(&val, (const void *)(uintptr_t)a0, 4);
+                if (val != (uint32_t)a2) { ret = 0; break; }
+                if (remaining <= 0) { ret = -L_ETIMEDOUT; break; }
+            }
+        } else if (op == 4) {     /* CMP_REQUEUE: compare first */
+            uint32_t val;
+            memcpy(&val, (const void *)(uintptr_t)a0, 4);
+            ret = (val != (uint32_t)a5) ? -L_EAGAIN : 0;
+        } else if (op == 1 || op == 3 || op == 10) {
+            ret = 0;              /* WAKE / REQUEUE / WAKE_BITSET */
         } else {
             ret = -L_ENOSYS;
         }
@@ -1754,6 +2034,7 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
         break;
     }
     case SYS_getrandom: {
+        if (a1 < 0) { ret = -L_EINVAL; break; } /* size_t cast trap */
         unsigned char *p = (unsigned char *)(uintptr_t)a0;
 #ifdef __APPLE__
         arc4random_buf(p, (size_t)a1);
@@ -1786,8 +2067,14 @@ long lp_shim(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
     }
     case SYS_prlimit64:
     case SYS_getrlimit: {
-        /* struct rlimit { u64 cur, max; } */
-        long resource = a0;
+        /* struct rlimit { u64 cur, max; }
+         * prlimit64(pid, resource, new, old): resource is a1.
+         * getrlimit(resource, old): resource is a0. v0.2.8 used a0
+         * for both, so prlimit64 read the pid as the resource. */
+        long resource = (nr == SYS_prlimit64) ? a1 : a0;
+        if (resource < 0 || resource >= 16) { /* RLIMIT_NLIMITS */
+            ret = -L_EINVAL; break;
+        }
         unsigned char *old = (unsigned char *)(uintptr_t)
             (nr == SYS_prlimit64 ? a3 : a1);
         if (old) {
@@ -1950,15 +2237,27 @@ int lp_is_brk(uint32_t instr) {
 }
 int lp_build_trap_trampoline(unsigned char *stub, uint64_t site,
                              uint64_t shim_addr) {
+    /* v0.2.8 encoding bugs (all three verified by decoding):
+     * mov base 0xd2820008 set imm bit 12, so x8 was 14094, not
+     * 9998 -- the shim never saw LP_TRAP_NR and returned -ENOSYS
+     * through a never-set x17. ldr x0 imm loaded stub+20, not the
+     * site literal at +24. And x17 (shim-entry return address)
+     * was never loaded at all.
+     * Layout (56B): code at 0..23, literals site/ret/shim/orig
+     * at +24/+32/+40/+48. ldr literal imm19 = byte offset / 4. */
     uint32_t *sw = (uint32_t *)stub;
-    sw[0] = 0xd2820008u | ((uint32_t)LP_TRAP_NR << 5); /* mov x8,#9998 */
-    sw[1] = 0x58000080u; /* ldr x0, [pc, #16] -> site at +24 */
-    sw[2] = 0x580000d0u; /* ldr x16, [pc, #24] -> shim at +32 */
-    sw[3] = 0xd61f0200u; /* br x16 */
-    sw[4] = 0xd503201fu; /* nop pad: literals 8-aligned at +24 */
-    sw[5] = 0xd503201fu;
+    uint64_t ret_addr = site + 4;
+    uint64_t orig = 0xd4200000u; /* brk #0 until patcher overwrites */
+    sw[0] = 0xd2800008u | ((uint32_t)LP_TRAP_NR << 5); /* mov x8,#9998 */
+    sw[1] = 0x580000a0u; /* ldr x0, [pc, #20] -> site at +24 */
+    sw[2] = 0x58000141u; /* ldr x1, [pc, #40] -> orig at +48 */
+    sw[3] = 0x580000b1u; /* ldr x17, [pc, #20] -> ret at +32 */
+    sw[4] = 0x580000d0u; /* ldr x16, [pc, #24] -> shim at +40 */
+    sw[5] = 0xd61f0200u; /* br x16 */
     memcpy(stub + 24, &site, 8);
-    memcpy(stub + 32, &shim_addr, 8);
+    memcpy(stub + 32, &ret_addr, 8);
+    memcpy(stub + 40, &shim_addr, 8);
+    memcpy(stub + LP_TRAP_TRAMP_ORIG_OFF, &orig, 8);
     return (int)LP_TRAP_TRAMP_SZ;
 }
 /* Spin/timeout predicate (host-testable): a run is over budget if it
@@ -2270,18 +2569,24 @@ extern void lp_signal_entry(int sig, siginfo_t *info, void *uctx);
 static void lp_install_guest_handlers(struct sigaction olds[5]) {
     /* Run the handler on a dedicated host altstack, never the guest
      * stack: guest sp may be near its limit or corrupted, and handler
-     * frames on it would fault recursively. Installed once. */
-    static unsigned char *altstack_mem;
+     * frames on it would fault recursively. sigaltstack is
+     * PER-THREAD and guest runs land on arbitrary GCD worker
+     * threads, so install on every call with thread-local memory
+     * (v0.2.8 installed once process-wide: every later thread ran
+     * SA_ONSTACK handlers with no altstack at all). The mapping is
+     * kept for the thread's lifetime (bounded by worker-pool size). */
+    static _Thread_local unsigned char *altstack_mem;
     if (!altstack_mem) {
-        altstack_mem = mmap(NULL, 256u << 10, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (altstack_mem != MAP_FAILED) {
-            stack_t ss;
-            memset(&ss, 0, sizeof ss);
-            ss.ss_sp = altstack_mem;
-            ss.ss_size = 256u << 10;
-            sigaltstack(&ss, NULL);
-        } else altstack_mem = NULL;
+        void *p = mmap(NULL, 256u << 10, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) altstack_mem = (unsigned char *)p;
+    }
+    if (altstack_mem) {
+        stack_t ss;
+        memset(&ss, 0, sizeof ss);
+        ss.ss_sp = altstack_mem;
+        ss.ss_size = 256u << 10;
+        sigaltstack(&ss, NULL);
     }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -2334,20 +2639,21 @@ static void *lp_watchdog_thread(void *argp) {
         struct timespec ts = { 0, 50 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
-    if (!g_watchdog_done && arg->gen == g_watchdog_gen && g_guest_active) {
+    /* Deadline reached: keep SIGALRMing every 2s until the run is
+     * done (v0.2.8 fired twice then gave up, so a guest that
+     * survived both -- signal blocked then unblocked, handler
+     * longjmp raced -- hung forever with watchdog_fired=1). */
+    while (!g_watchdog_done && arg->gen == g_watchdog_gen &&
+           g_guest_active) {
         g_watchdog_fired = 1;
         pthread_kill(arg->guest, SIGALRM);
-        /* Escalate once: if the first SIGALRM was lost/blocked and
-         * the guest is still active 2s later, send it again. The UI
-         * status line shows watchdog_fired=1 either way. */
         for (int i = 0; i < 40; i++) {
-            if (g_watchdog_done || arg->gen != g_watchdog_gen || !g_guest_active)
+            if (g_watchdog_done || arg->gen != g_watchdog_gen ||
+                !g_guest_active)
                 break;
             struct timespec ts = { 0, 50 * 1000 * 1000 };
             nanosleep(&ts, NULL);
         }
-        if (!g_watchdog_done && arg->gen == g_watchdog_gen && g_guest_active)
-            pthread_kill(arg->guest, SIGALRM);
     }
     free(arg);
     return NULL;
@@ -2355,19 +2661,56 @@ static void *lp_watchdog_thread(void *argp) {
 static void __attribute__((unused)) lp_watchdog_start(void) {
     g_watchdog_fired = 0;
     g_watchdog_done = 0;
+    g_watchdog_armed = 0;
+    /* Spin-guard/watchdog clock starts at guest entry (this is
+     * called immediately before every lp_enter_guest), not at run
+     * reset: image loading and the smoke guest must not eat the
+     * main guest's budget (v0.2.8 stamped it in reset). */
+    g_run_start_mono = lp_mono_now();
     int gen = ++g_watchdog_gen;
     lp_watchdog_arg *arg = malloc(sizeof *arg);
-    if (!arg) return;
+    if (!arg) {
+        sb_printf(&g_log, "watchdog: FAILED to allocate; guest run "
+                          "is unguarded except spin guards\n");
+        return;
+    }
     arg->guest = pthread_self();
     arg->gen = gen;
     pthread_t th;
-    if (pthread_create(&th, NULL, lp_watchdog_thread, arg) == 0)
+    int rc = pthread_create(&th, NULL, lp_watchdog_thread, arg);
+    if (rc == 0) {
         pthread_detach(th);
-    else free(arg);
+        g_watchdog_armed = 1;
+    } else {
+        sb_printf(&g_log, "watchdog: pthread_create FAILED (%s); "
+                          "guest run is unguarded except spin guards\n",
+                  strerror(rc));
+        free(arg);
+    }
 }
 static void __attribute__((unused)) lp_watchdog_stop(void) {
     g_watchdog_done = 1;
+    g_watchdog_armed = 0;
     g_watchdog_gen++; /* invalidate any in-flight watchdog thread */
+}
+
+/* Refuse guest entry while a debugger is attached (P_TRACED==1):
+ * any unpatched trap then stops the whole process with no
+ * in-process recovery. traced 0 (detached) and -1 (unknown, host)
+ * proceed. Stamps g_traced_at_entry for status/breadcrumbs. */
+static int __attribute__((unused)) lp_check_entry_traced(char *err,
+                                                         size_t errlen) {
+    int traced = lp_debugger_traced();
+    g_traced_at_entry = traced;
+    if (traced != 1) return 0;
+    if (err && errlen)
+        snprintf(err, errlen,
+                 "Debugger is still attached (P_TRACED) at guest "
+                 "entry, so the guest was not started: a trap would "
+                 "stop the whole app. Wait for StikDebug to detach "
+                 "(diagnostics: \"debugger attached now (P_TRACED): "
+                 "no\"), then run again.");
+    return -1;
 }
 
 /* Implemented in shim_asm.S (arm64). On other hosts (unit tests) the
@@ -2406,6 +2749,68 @@ static void trap_guard_handler(int sig) {
 
 #endif
 
+/* Save the thread signal mask and unblock the signals the
+ * prepare/probe path depends on. GCD workers may run with signals
+ * blocked; a blocked SIGTRAP/SIGSEGV during the TXM brk or the probe
+ * ret turns a recoverable trap into a stopped process. Restore the
+ * saved mask afterwards. */
+static void lp_unblock_guest_signals(sigset_t *old_mask) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGALRM);
+    sigaddset(&set, SIGSEGV);
+    sigaddset(&set, SIGBUS);
+    sigaddset(&set, SIGILL);
+    sigaddset(&set, SIGTRAP);
+    pthread_sigmask(SIG_UNBLOCK, &set, old_mask);
+}
+static void lp_restore_signal_mask(const sigset_t *old_mask) {
+    pthread_sigmask(SIG_SETMASK, old_mask, NULL);
+}
+
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
+/* Ask the debugger to detach, then VERIFY P_TRACED actually cleared
+ * (poll up to ~2s) and log the result. v0.2.8 fired the detach brk
+ * and assumed: if detach silently failed, the guest then ran under
+ * the debugger and the first trap froze the whole app. Guest entry
+ * separately refuses while traced, so a failed detach degrades to
+ * a plain error, not a freeze. */
+static void lp_detach_and_verify(void) {
+    struct sigaction sa, old_trap;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = trap_guard_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTRAP, &sa, &old_trap);
+    g_trap_fired = 0; g_trap_sig = 0;
+    g_expecting_trap = 1;
+    if (sigsetjmp(g_trap_jmp, 1) == 0) lp_jit26_detach();
+    g_expecting_trap = 0;
+    sigaction(SIGTRAP, &old_trap, NULL);
+    if (g_trap_fired)
+        lp_acquire_logf("detach brk trapped (signal %d); polling "
+                        "P_TRACED anyway", (int)g_trap_sig);
+    int traced = lp_debugger_traced();
+    int waited_ms = 0;
+    while (traced == 1 && waited_ms < 2000) {
+        struct timespec ts = { 0, 50 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+        waited_ms += 50;
+        traced = lp_debugger_traced();
+    }
+    if (traced == 0)
+        lp_acquire_logf("detach verified: P_TRACED clear after ~%dms",
+                        waited_ms);
+    else if (traced == 1)
+        lp_acquire_logf("detach UNVERIFIED: still P_TRACED after 2s; "
+                        "guest entry will refuse until the debugger "
+                        "detaches");
+    else
+        lp_acquire_logf("detach state unknown: P_TRACED query failed");
+}
+#else
+static void lp_detach_and_verify(void) {}
+#endif
+
 /* Prove a candidate region actually executes before caching it:
  * write a bare `ret` at offset 0 through the writable side, then
  * call it under a signal guard. On TXM the pre-TXM mprotect path
@@ -2415,8 +2820,8 @@ static void trap_guard_handler(int sig) {
  * Returns 1 if the ret executed, 0 if it faulted (signal in
  * *sig_out). Caller sets up writability per method beforehand;
  * for LP_M_MPROTECT the region must already be flipped RX. */
-static int lp_probe_executable(unsigned char *rx, unsigned char *rw,
-                               enum lp_method method, int *sig_out) {
+static int lp_probe_executable_inner(unsigned char *rx, unsigned char *rw,
+                                     enum lp_method method, int *sig_out) {
     *sig_out = 0;
 #if defined(__APPLE__) && defined(__aarch64__) && !defined(LP_HOST_TEST)
     uint32_t ret_insn = 0xd65f03c0u; /* ret */
@@ -2447,6 +2852,14 @@ static int lp_probe_executable(unsigned char *rx, unsigned char *rw,
     return 1;
 #endif
 }
+static int lp_probe_executable(unsigned char *rx, unsigned char *rw,
+                               enum lp_method method, int *sig_out) {
+    sigset_t old_mask;
+    lp_unblock_guest_signals(&old_mask);
+    int rc = lp_probe_executable_inner(rx, rw, method, sig_out);
+    lp_restore_signal_mask(&old_mask);
+    return rc;
+}
 
 /* Obtain (or reuse) an executable region of at least `need` bytes.
  * Sets g_rx (execute/read address), g_rw (writable alias), g_method.
@@ -2457,8 +2870,20 @@ static int lp_probe_executable(unsigned char *rx, unsigned char *rw,
  * pre-TXM mprotect fallback is only kept if that probe passes; on
  * TXM it faults, and the error names the TXM failure instead of
  * caching a dead region for the whole launch (v0.2.2). */
-static int lp_acquire_region_locked(size_t need, char *err, size_t errlen) {
-    if (g_rx && g_region_sz >= need) return 0; /* cached, probe-verified */
+static int lp_acquire_region_locked_inner(size_t need, char *err,
+                                          size_t errlen) {
+    if (g_rx && g_region_sz >= need) {
+        /* Cached region, but a debugger attached again since: run
+         * the detach half of the protocol so the workload that
+         * follows is debugger-free (entry refuses while traced). */
+        if (g_method == LP_M_TXM_ALIAS && lp_debugger_traced() == 1) {
+            g_acquire_t0 = lp_mono_now();
+            lp_acquire_logf("region already cached; debugger attached "
+                            "again, re-running detach");
+            lp_detach_and_verify();
+        }
+        return 0;
+    }
     g_acquire_count++;
     g_acquire_log[0] = 0;
     g_acquire_t0 = lp_mono_now();
@@ -2502,27 +2927,31 @@ static int lp_acquire_region_locked(size_t need, char *err, size_t errlen) {
 
     uint32_t cs = lp_cs_status();
     int traced = lp_debugger_traced();
-    if (traced == 0) {
-        /* v0.2.6: gate on live attachment (P_TRACED), not sticky
-         * CS_DEBUGGED. No debugger now => plain error, NO brk issued.
-         * A brk with no script servicing it stops the whole process
-         * (heartbeat, watchdog, UI) with no in-process recovery --
-         * that is the v0.2.4/v0.2.5 freeze signature. */
-        lp_acquire_logf("no debugger attached now (P_TRACED clear, "
+    if (traced != 1) {
+        /* Fail closed (v0.2.9): only a positively-traced process may
+         * issue the TXM brk. v0.2.8 refused traced==0 but proceeded
+         * on traced==-1 (sysctl failed), i.e. issued brk #0xf00d
+         * with attachment unproven -- a brk with no script servicing
+         * it stops the whole process (heartbeat, watchdog, UI) with
+         * no in-process recovery, the v0.2.4/v0.2.5 freeze signature. */
+        lp_acquire_logf("debugger not positively attached (P_TRACED %s, "
                         "csops=0x%08x, CS_DEBUGGED %s); TXM brk NOT issued",
+                        traced == 0 ? "clear" : "unknown",
                         cs, (cs & LP_CS_DEBUGGED) ? "set (sticky)" : "clear");
         snprintf(err, errlen,
-                 "No debugger is attached right now (P_TRACED clear, "
-                 "csops=0x%08x), so the StikDebug region request was not "
-                 "sent. Tap \"Request JIT from StikDebug\", approve the "
-                 "request, wait until diagnostics say \"debugger attached "
-                 "now (P_TRACED): YES\", then run again. (MAP_JIT: %s.)",
+                 "No debugger is positively attached right now "
+                 "(P_TRACED %s, csops=0x%08x), so the StikDebug region "
+                 "request was not sent. Tap \"Request JIT from "
+                 "StikDebug\", approve the request, wait until "
+                 "diagnostics say \"debugger attached now (P_TRACED): "
+                 "YES\", then run again. (MAP_JIT: %s.)",
+                 traced == 0 ? "clear" : "unknown",
                  cs, strerror(mapjit_errno));
         return -1;
     }
-    lp_acquire_logf("debugger attached now (P_TRACED %s, csops=0x%08x); "
+    lp_acquire_logf("debugger attached now (P_TRACED yes, csops=0x%08x); "
                     "preparing %zu bytes (%zu pages for the script to touch)",
-                    traced > 0 ? "yes" : "unknown", cs, size, size / 16384);
+                    cs, size, size / 16384);
 
     /* 2. StikDebug TXM protocol: ask the attached debugger's universal
      * script to prepare an RX region (brk #0xf00d, x16=1, NULL address
@@ -2552,6 +2981,21 @@ static int lp_acquire_region_locked(size_t need, char *err, size_t errlen) {
                             "loop, then single TXM prepare brk");
             struct timespec ts = { 0, 750 * 1000 * 1000 };
             nanosleep(&ts, NULL);
+            /* Recheck immediately before the brk: the debugger may
+             * have detached during the settle. Fail closed. */
+            if (lp_debugger_traced() != 1) {
+                lp_acquire_logf("debugger detached during settle "
+                                "(P_TRACED no longer set); TXM brk "
+                                "NOT issued");
+                snprintf(err, errlen,
+                         "The debugger detached during the prepare "
+                         "settle, so the StikDebug region request was "
+                         "not sent. Tap \"Request JIT from StikDebug\" "
+                         "again and wait for \"Executable region "
+                         "ready\" before running.");
+                sigaction(SIGTRAP, &old_trap, NULL);
+                return -1;
+            }
             lp_acquire_logf("issuing TXM prepare brk #0xf00d (x16=1, "
                             "x0=NULL, x1=%zu) -- if the app freezes "
                             "here, universal.js is not servicing: "
@@ -2620,11 +3064,9 @@ static int lp_acquire_region_locked(size_t need, char *err, size_t errlen) {
             g_rw = (unsigned char *)(uintptr_t)rw;
             g_region_sz = size;
             g_method = LP_M_TXM_ALIAS;
-            /* Detach: region stays executable, guest runs debugger-free. */
-            g_trap_fired = 0;
-            g_expecting_trap = 1;
-            if (sigsetjmp(g_trap_jmp, 1) == 0) lp_jit26_detach();
-            g_expecting_trap = 0;
+            /* Detach and verify P_TRACED cleared (poll ~2s, logged):
+             * region stays executable, guest runs debugger-free. */
+            lp_detach_and_verify();
             sigaction(SIGTRAP, &old_trap, NULL);
             return 0;
         }
@@ -2684,9 +3126,28 @@ static int lp_acquire_region_locked(size_t need, char *err, size_t errlen) {
     return -1;
 }
 
+static int lp_acquire_region_locked(size_t need, char *err, size_t errlen) {
+    sigset_t old_mask;
+    lp_unblock_guest_signals(&old_mask);
+    int rc = lp_acquire_region_locked_inner(need, err, errlen);
+    lp_restore_signal_mask(&old_mask);
+    return rc;
+}
 static int lp_acquire_region(size_t need, char *err, size_t errlen);
 int lp_prepare_region(char *err, size_t errlen) {
-    return lp_acquire_region(LP_REGION_NEED, err, errlen);
+    /* Try-lock the run mutex: preparing (which may detach) while a
+     * guest is running would race the region/globals. Refuse
+     * plainly; the caller can retry when the run finishes. */
+    if (pthread_mutex_trylock(&g_run_mutex) != 0) {
+        snprintf(err, errlen,
+                 "A guest run is already in progress, so the "
+                 "executable region was not prepared. Wait for it to "
+                 "finish, then request JIT again.");
+        return -1;
+    }
+    int rc = lp_acquire_region(LP_REGION_NEED, err, errlen);
+    pthread_mutex_unlock(&g_run_mutex);
+    return rc;
 }
 int lp_region_ready(void) {
     return g_rx && g_region_sz >= LP_REGION_NEED;
@@ -2742,8 +3203,26 @@ static void lp_region_write_end(uintptr_t rx_addr, size_t len) {
     if (g_method == LP_M_MPROTECT)
         mprotect(g_rx, g_region_sz, PROT_READ | PROT_EXEC);
     if (rx_addr && len) sys_icache_invalidate((void *)rx_addr, len);
+    /* Patching writes trampolines into the tramp area, which is NOT
+     * inside [rx_addr, rx_addr+len) for arena/image writes: without
+     * this, stale icache lines for fresh trampolines are executed
+     * (v0.2.8 invalidated only the written range). Clamped to the
+     * actual region (Gate 1 regions can be smaller). */
+    if (g_rx && g_region_sz > LP_ARENA_SZ) {
+        size_t tramp_len = g_region_sz - LP_ARENA_SZ;
+        if (tramp_len > LP_TRAMP_AREA) tramp_len = LP_TRAMP_AREA;
+        sys_icache_invalidate(g_rx + LP_ARENA_SZ, tramp_len);
+    }
 #else
     (void)rx_addr; (void)len;
+#endif
+}
+/* Invalidate the whole region before guest entry: covers image,
+ * trampolines and smoke page regardless of which write path last
+ * touched them. */
+static void __attribute__((unused)) lp_icache_invalidate_region(void) {
+#ifdef __APPLE__
+    if (g_rx && g_region_sz) sys_icache_invalidate(g_rx, g_region_sz);
 #endif
 }
 
@@ -2774,6 +3253,30 @@ static int lp_host_map_known(uintptr_t addr) {
             addr < g_host_maps[i].addr + g_host_maps[i].len)
             return 1;
     return 0;
+}
+/* Forget [addr, addr+len) after a successful guest munmap, so a
+ * later MAP_FIXED/mprotect check cannot treat recycled host memory
+ * as guest-owned. Partial overlaps are trimmed (split if the hole
+ * is interior and the table has room). */
+static void lp_host_map_untrack(uintptr_t addr, size_t len) {
+    uintptr_t end = addr + len;
+    for (int i = 0; i < g_host_maps_n; i++) {
+        uintptr_t a = g_host_maps[i].addr;
+        uintptr_t b = a + g_host_maps[i].len;
+        if (end <= a || addr >= b) continue;
+        if (addr <= a && end >= b) { /* fully covered: remove */
+            g_host_maps[i] = g_host_maps[--g_host_maps_n];
+            i--;
+        } else if (addr <= a) {      /* trim head */
+            g_host_maps[i].addr = end;
+            g_host_maps[i].len = (size_t)(b - end);
+        } else if (end >= b) {       /* trim tail */
+            g_host_maps[i].len = (size_t)(addr - a);
+        } else {                     /* interior hole: split */
+            g_host_maps[i].len = (size_t)(addr - a);
+            lp_host_map_track(end, (size_t)(b - end));
+        }
+    }
 }
 
 /* Patch every svc #0 and TPIDR_EL0 site in [rx_addr, rx_addr+len)
@@ -2836,6 +3339,8 @@ static int lp_patch_range(uintptr_t rx_addr, unsigned char *rw_ptr,
             entry_addr = (uint64_t)(uintptr_t)&lp_shim_entry;
 #endif
             lp_build_trap_trampoline(stub, site, entry_addr);
+            uint64_t orig = instr;
+            memcpy(stub + LP_TRAP_TRAMP_ORIG_OFF, &orig, 8);
             uint32_t b = lp_encode_b(site, stub_rx);
             if (!b) return -1;
             text[j / 4] = b;
@@ -2867,9 +3372,11 @@ static void lp_reset_run_state(void) {
     g_last_syscall_nr = -1; g_syscall_count = 0;
     g_repeat_nr = -1; g_repeat_count = 0; g_repeat_max = 0;
     g_last_a0 = g_last_a1 = g_last_a2 = 0;
-    g_watchdog_fired = 0; g_watchdog_done = 1;
-    g_phase = 0; g_run_start_mono = lp_mono_now();
+    g_watchdog_fired = 0; g_watchdog_done = 1; g_watchdog_armed = 0;
+    g_phase = 0; g_run_start_mono = 0; /* stamped at guest entry */
+    g_traced_at_entry = -1;
     g_emulated_faults_fwd_decl = 0; g_last_fault_pc_fwd = 0;
+    g_last_fault_instr_fwd = 0;
     g_last_fault_pc = g_last_fault_lr = g_last_fault_sp = 0;
     g_last_fault_addr = 0; g_last_fault_instr = 0;
     g_emulated_faults = 0;
@@ -2895,7 +3402,13 @@ static void lp_reset_run_state(void) {
  * startup confuses the diagnosis. Sets g_smoke_result; returns 1 on
  * PASS. Restores output/log/counters it polluted. */
 static int lp_run_smoke(size_t smoke_off) {
-    g_phase = 1; if (!g_run_start_mono) g_run_start_mono = lp_mono_now();
+    g_phase = 1;
+    if (lp_check_entry_traced(NULL, 0) != 0) {
+        snprintf(g_smoke_result, sizeof g_smoke_result,
+                 "smoke: FAIL debugger still attached (P_TRACED) at "
+                 "entry; guest not started");
+        return 0;
+    }
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
     unsigned char *smoke_rw = g_rw + smoke_off;
     uint64_t smoke_rx = (uint64_t)(uintptr_t)(g_rx + smoke_off);
@@ -2906,6 +3419,12 @@ static int lp_run_smoke(size_t smoke_off) {
     lp_region_write_end((uintptr_t)smoke_rx, PAGE_SZ);
     unsigned char *sstack = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (sstack == MAP_FAILED) {
+        snprintf(g_smoke_result, sizeof g_smoke_result,
+                 "smoke: FAIL stack mmap failed: %s", strerror(errno));
+        return 0;
+    }
+    lp_icache_invalidate_region();
     struct sigaction olds[5];
     lp_install_guest_handlers(olds);
     g_emulated_faults = 0;
@@ -2955,6 +3474,8 @@ static int lp_run_smoke(size_t smoke_off) {
     g_last_syscall_nr = -1; g_syscall_count = 0; g_guest_tpidr = 0;
     g_repeat_nr = -1; g_repeat_count = 0; g_repeat_max = 0;
     g_emulated_faults = 0;
+    g_emulated_faults_fwd_decl = 0; g_last_fault_pc_fwd = 0;
+    g_last_fault_instr_fwd = 0;
     lp_fds_reset();
     return strncmp(g_smoke_result, "smoke: PASS", 11) == 0;
 #else
@@ -2988,6 +3509,15 @@ static int lp_heap_reset(char *err, size_t errlen) {
 lp_result lp_run_guest(const char *elf_path) {
     lp_result r;
     memset(&r, 0, sizeof r);
+    if (pthread_mutex_trylock(&g_run_mutex) != 0) {
+        snprintf(r.error, sizeof r.error,
+                 "Another guest run or region prepare is already in "
+                 "progress; this run was not started.");
+        snprintf(r.smoke, sizeof r.smoke, "smoke: not run (busy)");
+        r.output = strdup("");
+        r.syscall_log = strdup("");
+        return r;
+    }
     lp_reset_run_state();
 
     FILE *f = fopen(elf_path, "rb");
@@ -3066,19 +3596,22 @@ lp_result lp_run_guest(const char *elf_path) {
     g_tpidr_sites = tpidr_total;
     /* Extra trampolines after the tpidr area: dc zva emulation and
      * CTR_EL0 constants (64-byte slots for both). */
-    int extra_total = 0;
+    int extra_total = 0, brk_total = 0;
     for (int i = 0; i < e_phnum; i++) {
         const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
         if (rd32(ph) != 1 || !(rd32(ph + 4) & 1)) continue;
         const uint32_t *text = (const uint32_t *)(elf + rd64(ph + 8));
         uint64_t filesz = rd64(ph + 32);
-        for (uint64_t j = 0; j + 4 <= filesz; j += 4)
+        for (uint64_t j = 0; j + 4 <= filesz; j += 4) {
             if (lp_cache_op(text[j / 4]) == 2 || lp_is_ctr(text[j / 4]))
                 extra_total++;
+            if (lp_is_brk(text[j / 4])) brk_total++;
+        }
     }
     size_t tramp_sz = ((size_t)svc_total * TRAMP_SZ +
                        (size_t)tpidr_total * LP_TPIDR_TRAMP_SZ +
                        (size_t)extra_total * LP_ZVA_TRAMP_SZ +
+                       (size_t)brk_total * LP_TRAP_TRAMP_SZ +
                        PAGE_SZ - 1) & ~(size_t)(PAGE_SZ - 1);
     size_t region_sz = image_sz + tramp_sz + PAGE_SZ; /* + smoke page */
 
@@ -3096,6 +3629,10 @@ lp_result lp_run_guest(const char *elf_path) {
     g_crumb_lo = (uintptr_t)lo;
     g_crumb_entry = (uintptr_t)(e_entry + bias);
 
+    if (lp_check_entry_traced(r.error, sizeof r.error) != 0) {
+        free(elf);
+        goto done;
+    }
     /* Smoke guest first, in the extra page after the trampolines:
      * proves entry jump + RX execution + shim entry/return before musl
      * startup gets a chance to confuse the diagnosis. */
@@ -3138,7 +3675,7 @@ lp_result lp_run_guest(const char *elf_path) {
      *             .quad ret_addr; .quad shim_entry   (48 bytes w/ pad)
      * Absolute literals solve the +-128MB branch range to host code. */
     unsigned char *tramp = g_rw + image_sz;
-    int tramp_idx = 0, tpidr_idx = 0, extra_idx = 0;
+    int tramp_idx = 0, tpidr_idx = 0, extra_idx = 0, brk_idx = 0;
     bool patch_ok = true;
     for (int i = 0; i < e_phnum && patch_ok; i++) {
         const unsigned char *ph = elf + e_phoff + (size_t)i * e_phentsize;
@@ -3197,6 +3734,32 @@ lp_result lp_run_guest(const char *elf_path) {
                 if (!b) { patch_ok = false; break; }
                 text[j / 4] = b;
                 tpidr_idx++;
+                continue;
+            }
+            if (lp_is_brk(text[j / 4])) {
+                /* Gate 1 brk sites get the same trap trampoline as
+                 * Gate 2 (v0.2.8 patched only Gate 2): a musl
+                 * trap/abort must report, not stop the process. */
+                uint64_t site = va + bias + j;
+                size_t slot = (size_t)svc_total * TRAMP_SZ +
+                    (size_t)tpidr_total * LP_TPIDR_TRAMP_SZ +
+                    (size_t)extra_total * LP_ZVA_TRAMP_SZ +
+                    (size_t)brk_idx * LP_TRAP_TRAMP_SZ;
+                unsigned char *stub = tramp + slot;
+                uint64_t stub_rx = (uint64_t)(uintptr_t)(g_rx + image_sz) +
+                    (uint64_t)slot;
+                uint64_t entry_addr = 0;
+#if defined(__aarch64__) && !defined(LP_HOST_TEST)
+                entry_addr = (uint64_t)(uintptr_t)&lp_shim_entry;
+#endif
+                lp_build_trap_trampoline(stub, site, entry_addr);
+                uint64_t orig = text[j / 4];
+                memcpy(stub + LP_TRAP_TRAMP_ORIG_OFF, &orig, 8);
+                uint32_t b = lp_encode_b(site, stub_rx);
+                if (!b) { patch_ok = false; break; }
+                text[j / 4] = b;
+                g_patched_brk++;
+                brk_idx++;
                 continue;
             }
             if (text[j / 4] != LP_SVC_ENCODING) continue;
@@ -3276,12 +3839,18 @@ lp_result lp_run_guest(const char *elf_path) {
     if (g_method == LP_M_MAP_JIT) lp_jit_write_protect(1);
     if (g_method == LP_M_MPROTECT)
         mprotect(g_rx, g_region_sz, PROT_READ | PROT_EXEC);
-    sys_icache_invalidate(g_rx, region_sz);
 #endif
+    lp_icache_invalidate_region(); /* whole region, not just image */
     g_emulated_faults = 0;
+    g_emulated_faults_fwd_decl = 0; g_last_fault_pc_fwd = 0;
+    g_last_fault_instr_fwd = 0;
     g_last_fault_addr = 0; g_last_fault_instr = 0; g_last_fault_pc = 0;
 
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
+    if (lp_check_entry_traced(r.error, sizeof r.error) != 0) {
+        munmap(stack, STACK_SZ);
+        goto done;
+    }
     struct sigaction olds[5];
     lp_install_guest_handlers(olds);
 
@@ -3355,7 +3924,8 @@ done:
              "emulated_faults=%d fault_pc=0x%lx fault_lr=0x%lx "
              "fault_sp=0x%lx fault_addr=0x%lx fault_instr=0x%08x "
              "tpidr_sites=%d patched_cache=%d patched_brk=%d guest_tpidr=0x%lx raw_tpidr=0x%lx "
-             "repeat_max=%ld last_args=0x%lx,0x%lx,0x%lx",
+             "repeat_max=%ld last_args=0x%lx,0x%lx,0x%lx "
+             "traced_at_entry=%d watchdog_armed=%d",
              (unsigned long)g_crumb_region, g_region_sz,
              (unsigned long)g_crumb_bias, (unsigned long)g_crumb_lo,
              (unsigned long)g_crumb_entry, r.svc_sites,
@@ -3369,9 +3939,11 @@ done:
              g_tpidr_sites, g_patched_cache, g_patched_brk, (unsigned long)g_guest_tpidr,
              (unsigned long)g_last_fault_tpidr_raw, (long)g_repeat_max,
              (unsigned long)g_last_a0, (unsigned long)g_last_a1,
-             (unsigned long)g_last_a2);
+             (unsigned long)g_last_a2,
+             (int)g_traced_at_entry, (int)g_watchdog_armed);
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
+    pthread_mutex_unlock(&g_run_mutex);
     return r;
 }
 
@@ -3505,6 +4077,17 @@ lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
                          const char *const *argv, int argc) {
     lp_result r;
     memset(&r, 0, sizeof r);
+    if (pthread_mutex_trylock(&g_run_mutex) != 0) {
+        snprintf(r.error, sizeof r.error,
+                 "Another guest run or region prepare is already in "
+                 "progress; this command was not started.");
+        snprintf(r.smoke, sizeof r.smoke, "smoke: not run (busy)");
+        snprintf(r.breadcrumbs, sizeof r.breadcrumbs, "cmd=%s busy",
+                 guest_path);
+        r.output = strdup("");
+        r.syscall_log = strdup("");
+        return r;
+    }
     lp_reset_run_state();
     lp_vfs_set_root(rootfs_path);
     snprintf(g_guest_exe, sizeof g_guest_exe, "%s", guest_path);
@@ -3542,6 +4125,10 @@ lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
     snprintf(r.method, sizeof r.method, "%s", lp_method_name(g_method));
     g_crumb_region = (uintptr_t)g_rx;
 
+    if (lp_check_entry_traced(r.error, sizeof r.error) != 0) {
+        free(main_img.elf); free(interp_img.elf);
+        goto done;
+    }
     if (!lp_run_smoke(LP_ARENA_SZ + LP_TRAMP_AREA)) {
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
         snprintf(r.error, sizeof r.error,
@@ -3643,9 +4230,17 @@ lp_result lp_run_command(const char *rootfs_path, const char *guest_path,
     free(main_img.elf);
     if (have_interp) free(interp_img.elf);
     g_emulated_faults = 0;
+    g_emulated_faults_fwd_decl = 0; g_last_fault_pc_fwd = 0;
+    g_last_fault_instr_fwd = 0;
     g_last_fault_addr = 0; g_last_fault_instr = 0; g_last_fault_pc = 0;
+    lp_icache_invalidate_region(); /* whole region before entry */
 
 #if defined(__aarch64__) && !defined(LP_HOST_TEST)
+    if (lp_check_entry_traced(r.error, sizeof r.error) != 0) {
+        munmap(stack, STACK_SZ);
+        lp_fds_reset();
+        goto done;
+    }
     struct sigaction olds[5];
     lp_install_guest_handlers(olds);
     struct timespec t0, t1;
@@ -3724,7 +4319,8 @@ done:
              "syscalls=%ld last_syscall=%s/%ld emulated_faults=%d "
              "fault_pc=0x%lx fault_lr=0x%lx fault_sp=0x%lx "
              "fault_addr=0x%lx fault_instr=0x%08x guest_tpidr=0x%lx "
-             "raw_tpidr=0x%lx repeat_max=%ld last_args=0x%lx,0x%lx,0x%lx cwd=%s",
+             "raw_tpidr=0x%lx repeat_max=%ld last_args=0x%lx,0x%lx,0x%lx cwd=%s "
+             "traced_at_entry=%d watchdog_armed=%d",
              guest_path, (unsigned long)g_crumb_region, g_region_sz,
              g_arena_off, g_tramp_off,
              (unsigned long)g_crumb_entry, g_patched_svc, g_patched_tpidr,
@@ -3739,8 +4335,10 @@ done:
              (unsigned long)g_guest_tpidr,
              (unsigned long)g_last_fault_tpidr_raw, (long)g_repeat_max,
              (unsigned long)g_last_a0, (unsigned long)g_last_a1,
-             (unsigned long)g_last_a2, g_cwd);
+             (unsigned long)g_last_a2, g_cwd,
+             (int)g_traced_at_entry, (int)g_watchdog_armed);
     r.output = g_out.buf ? g_out.buf : strdup("");
     r.syscall_log = g_log.buf ? g_log.buf : strdup("");
+    pthread_mutex_unlock(&g_run_mutex);
     return r;
 }

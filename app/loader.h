@@ -83,8 +83,11 @@ size_t lp_encode_dirent64(unsigned char *buf, size_t cap, uint64_t ino,
  * many seconds and reported as a plain timeout with breadcrumbs,
  * instead of freezing Run-all. */
 int lp_watchdog_seconds(void);
-/* Live guest status line (phase/elapsed/syscalls/last/faults),
- * polled by UI heartbeat while a command runs (v0.2.8). */
+/* Live guest status line (phase/elapsed/syscalls/last/faults/
+ * watchdog_armed/traced), polled by UI heartbeat while a command
+ * runs (v0.2.8). Guest entry is refused while traced==1 (v0.2.9):
+ * a debugger still attached at entry stops the whole process on
+ * any unpatched trap. */
 void lp_guest_status(char *buf, size_t len);
 /* Max consecutive repeats of one syscall number in the last run
  * (spin detection for timeout breadcrumbs). Host-testable. */
@@ -128,7 +131,15 @@ uint32_t lp_encode_b(uint64_t from, uint64_t to);
 /* Guest brk patching (v0.2.8): brk #imm in guest text branches to a
  * trap trampoline entering the shim, so a glibc trap/abort cannot
  * stop the whole process via an attached debugger. */
-#define LP_TRAP_TRAMP_SZ 40u
+/* Trap trampoline layout (56 bytes): mov x8,#9998; ldr x0,site;
+ * ldr x1,orig_instr; ldr x17,site+4 (shim-entry return address --
+ * v0.2.8 never set x17, and its mov/ldr encodings were wrong);
+ * ldr x16,shim; br x16; literals site/ret/shim/orig at +24/+32/
+ * +40/+48 (8-aligned). The builder defaults orig to brk #0; the
+ * patcher overwrites the +48 literal with the actual brk word so
+ * the shim can record fault_pc/fault_instr. */
+#define LP_TRAP_TRAMP_SZ 56u
+#define LP_TRAP_TRAMP_ORIG_OFF 48u
 int lp_is_brk(uint32_t instr);
 int lp_build_trap_trampoline(unsigned char *stub, uint64_t site,
                              uint64_t shim_addr);

@@ -49,8 +49,13 @@ command buffers, host replays them through MoltenVK/Metal
 - **Gate 1 PASSED on device (2026-12-15, v0.1.3)**: guest median
   0.127s vs native 0.245s (different compiler flags; the point is no
   emulation tax), checksums matched, clean exit.
-- **Gate 2 (v0.2.7, awaiting device verdict)** — v0.2.6 audit: acquisition gated on live P_TRACED attachment (CS_DEBUGGED is sticky and stays set after detach, so the old gate could issue the TXM brk with no script listening and stop the whole process); no debugger now = plain error, no brk. Region shrunk 14MB -> ~6.5MB (script touches one byte per 16KB page while the process is stopped). Diagnostics refresh live (1s + on return from StikDebug) instead of a stale pre-attach snapshot.
-- **Gate 2 (v0.2.5, awaiting device verdict)** — v0.2.1 got ld.so
+- **Gate 2 (v0.2.9, awaiting device verdict)** — audit-fix release,
+  see the v0.2.9 notes at the end of this file. The protocol is now
+  attach -> auto-prepare -> **detach** -> run: commands refuse to
+  run while a debugger is still attached (P_TRACED = yes), because
+  any guest `brk` would stop the whole process under the debugger.
+- **Gate 2 (v0.2.7)** — v0.2.6 audit: acquisition gated on live P_TRACED attachment (CS_DEBUGGED is sticky and stays set after detach, so the old gate could issue the TXM brk with no script listening and stop the whole process); no debugger now = plain error, no brk. Region shrunk 14MB -> ~6.5MB (script touches one byte per 16KB page while the process is stopped). Diagnostics refresh live (1s + on return from StikDebug) instead of a stale pre-attach snapshot.
+- **Gate 2 (v0.2.5)** — v0.2.1 got ld.so
   through 11 syscalls and ~1MB of arena (libraries loading), then
   SIGBUSed at `dc zva, x3` in ld.so `memset` (VA 0x1eee4): the real
   DCZID_EL0 advertises cache-line zeroing allowed, but executing
@@ -123,7 +128,8 @@ command buffers, host replays them through MoltenVK/Metal
   coreutils: real Fedora 44 aarch64 ls/cat/echo/uname/env/id/wc/head/
   sort/pwd/true from an embedded rootfs slice (`rootfs/`, provenance
   in `rootfs/README.md`). The loader loads the main image + ld.so
-  (PT_INTERP) into a 12MB arena inside the executable region; ld.so
+  (PT_INTERP) into a 6MB arena inside the ~6.5MB executable region
+  (shrunk from 14MB in v0.2.6); ld.so
   loads libraries itself through the shim, and every file-backed
   PROT_EXEC mapping is svc/TPIDR-patched before the shim returns.
   Guest file I/O is a read-only virtual FS over the slice
@@ -183,14 +189,35 @@ unknown syscalls return `-ENOSYS` and are logged, never faked;
 ## Build
 
 GitHub Actions (`macos-26`, standard free runner) builds an unsigned IPA:
-host tests → guest/rootfs ELF verification → arm64 app build → ad-hoc
-sign with entitlements → `LinuxPad v0.2.4.ipa` artifact. Sideload it, tap
-**Request JIT from StikDebug** (approve there) or launch it from
-StikDebug's JIT tab with universal.js, confirm CS_DEBUGGED in the
-diagnostics, then tap **Run all Gate 2 commands** (or **Run Gate 1
-test** for the bench). Note: Gate 2 needs a 14MB executable region; if
-Gate 1 ran first in the same launch, tap Request JIT again before
-Gate 2 so a bigger region can be prepared.
+version check against `app/Info.plist` → host tests (`-Werror`) →
+guest/rootfs ELF + DT_NEEDED-closure verification → arm64 app build
+(`-Werror`) → ad-hoc sign with entitlements, `codesign --verify
+--deep --strict`, entitlement values parsed as a plist → `LinuxPad
+v0.2.9.ipa` artifact (+ `.sha256`). The executable region is ~6.5MB
+(6MB arena + 512KB trampolines + smoke page), sized for Gate 2 and
+prepared once per launch; Gate 1 and Gate 2 share it.
+
+## Device retest protocol (v0.2.9)
+
+1. Sideload `LinuxPad v0.2.9.ipa` and launch it fresh. The pinned
+   header must read **v0.2.9 (build 14)** — include it in every
+   screenshot, so a stale install can never be mistaken for this
+   build.
+2. Tap **Request JIT from StikDebug** and approve universal.js
+   there. The status line must flip to **P_TRACED: yes** (live
+   debugger attachment — CS_DEBUGGED is sticky and proves nothing)
+   and the region then prepares automatically while attached.
+3. Wait for **region: ready**, then **detach in StikDebug**. The
+   status line must read **P_TRACED: no • region: ready** before
+   running anything; the app refuses to run commands while still
+   attached.
+4. Tap `ls /` first, then **Run all Gate 2 commands** (or **Run
+   Gate 1 test** for the bench). Screenshot the result with the
+   version header and status line visible.
+5. If anything freezes: screenshot immediately, header included.
+   Heartbeat clock + guest counters still moving = guest spinning
+   (watchdog will report a timeout); both frozen = whole process
+   stopped. Note which step and whether P_TRACED said yes or no.
 
 ## Licensing
 
@@ -218,3 +245,50 @@ glibc LGPL, etc.; see `rootfs/README.md`).
   Live guest status line (phase/elapsed/syscalls/last/faults/
   watchdog) polls once a second in the UI. Host tests 156/156;
   device verdict owed.
+- v0.2.9: audit-fix release (host-verified only; device verdict
+  owed — use the retest protocol above). Bugs found by audit and
+  fixed, each with a host regression test asserting the correct
+  Linux/ABI semantics independently of the implementation:
+  - Trap trampoline encoding: the `mov x8,#9998` word actually
+    decoded to imm16=14094 (so the shim never saw the trap number),
+    the `ldr x0` literal load targeted +20 instead of the site
+    literal, and x17 (the shim entry's return register) was never
+    loaded. The old host test rebuilt the expected word with the
+    builder's own formula and ratified both bugs; the test now
+    decodes imm16, every ldr-literal target, and the branch
+    register from the emitted stub.
+  - `statx(dirfd, "", AT_EMPTY_PATH)` returned -EBADF for
+    directory fds (only regular files were handled) — `ls` stats
+    its operand this way.
+  - dirfd-relative paths (`openat`/`newfstatat`/`statx`/
+    `faccessat` under a real directory fd) returned -ENOSYS;
+    bad dirfds now return -EBADF and file dirfds -ENOTDIR.
+  - `dup`/`dup3` refcounting: a closed fd stayed usable,
+    double-close succeeded, and `dup3(fd,fd)` inflated the count.
+    Duplicates share the file offset; closing one side leaves the
+    other working; a closed fd is -EBADF.
+  - `prlimit64` read the pid argument as the resource, so every
+    query reported unlimited; NOFILE now reports 1024/4096 and
+    STACK 8MB, invalid resources -EINVAL.
+  - futex: a matching WAIT returned instantly, turning glibc
+    retry loops into a hot spin; it now sleeps boundedly (slices,
+    word rechecked, capped) before reporting -EAGAIN/-ETIMEDOUT.
+    FUTEX_PRIVATE/CLOCK flag variants, CMP_REQUEUE
+    compare-mismatch (-EAGAIN), and a NULL futex word (-EFAULT,
+    previously a host crash) are covered too.
+  - `struct statx` layout: mtime is at offset 112 (80 is btime,
+    96 is ctime); timestamps are now written to the right fields.
+  - Test harness: missing guest/rootfs arguments silently skipped
+    those checks and still printed ALL PASS; it now fails loudly.
+    Exact executable-segment `brk` counts are asserted per shipped
+    binary (libc 13, ld.so 4, other libs/coreutils 0, guest 27).
+  - CI: `-Werror` for host and app C compiles, version derived
+    from Info.plist and checked against the workflow (mismatch
+    fails the build), DT_NEEDED closure of the rootfs slice,
+    exactly two `brk #0xf00d` sites in the app binary,
+    `codesign --verify --deep --strict`, entitlement values parsed
+    (not grepped), `THIRD-PARTY.md` shipped in the bundle, IPA
+    sha256 published, missing artifact is an error.
+  - UI/protocol: version+build pinned in the header, live
+    P_TRACED/region status, auto-prepare while attached, and
+    running while still attached is refused (detach first).

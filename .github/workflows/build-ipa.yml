@@ -5,15 +5,44 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Single source of truth for the release version is app/Info.plist;
+# EXPECTED_VERSION is what this workflow was cut for. The first step
+# derives VERSION from the plist and fails the build if the two
+# disagree, so an IPA can never be named for a different version
+# than the app inside it reports.
+env:
+  EXPECTED_VERSION: "0.2.9"
+  EXPECTED_BUILD: "14"
+
 jobs:
   build:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
+      - name: Derive version from Info.plist, fail on mismatch
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" app/Info.plist)
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" app/Info.plist)
+          echo "Info.plist version=$VERSION build=$BUILD"
+          if [ "$VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "version mismatch: Info.plist $VERSION != workflow $EXPECTED_VERSION"
+            exit 1
+          fi
+          if [ "$BUILD" != "$EXPECTED_BUILD" ]; then
+            echo "build mismatch: Info.plist $BUILD != workflow $EXPECTED_BUILD"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
       - name: Host unit tests (patcher + shim + VFS + decoder + rootfs)
         run: |
-          clang -O2 -Wall -Wextra -DLP_HOST_TEST -o /tmp/test_patcher \
+          # -Werror everywhere; unused-function is demoted for the
+          # host test only because loader.c's guest-handler install
+          # path is compiled but uncalled under LP_HOST_TEST (it is
+          # used in the app build, where -Werror applies in full).
+          clang -O2 -Wall -Wextra -Werror -Wno-error=unused-function \
+            -DLP_HOST_TEST -o /tmp/test_patcher \
             tests/test_patcher.c app/loader.c guest/bench.c
           /tmp/test_patcher guest/guest.elf rootfs
 
@@ -36,6 +65,71 @@ jobs:
           du -sh rootfs
           echo "rootfs slice checks passed"
 
+      - name: Verify DT_NEEDED closure of shipped ELF files
+        run: |
+          # Portable ELF parse (no readelf on the macOS runner):
+          # every DT_NEEDED of every shipped binary/library must
+          # resolve to a library actually present in the slice, and
+          # every coreutil's PT_INTERP must be the shipped ld.so.
+          python3 - <<'PYEOF'
+          import glob, os, struct, sys
+
+          def parse(path):
+              d = open(path, 'rb').read()
+              assert d[:4] == b'\x7fELF' and d[4] == 2, path + ': not ELF64'
+              phoff = struct.unpack_from('<Q', d, 32)[0]
+              phentsize, phnum = struct.unpack_from('<HH', d, 54)
+              segs, interp, dyn = [], None, None
+              for i in range(phnum):
+                  ph = d[phoff + i * phentsize: phoff + (i + 1) * phentsize]
+                  typ, flags = struct.unpack_from('<II', ph, 0)
+                  off, va, _pa, fsz = struct.unpack_from('<QQQQ', ph, 8)
+                  segs.append((typ, off, va, fsz))
+                  if typ == 3:  # PT_INTERP
+                      interp = d[off:off + fsz].split(b'\0')[0].decode()
+                  if typ == 2:  # PT_DYNAMIC
+                      dyn = (off, fsz)
+              needed = []
+              if dyn:
+                  off, fsz = dyn
+                  tags = [struct.unpack_from('<qQ', d, j)
+                          for j in range(off, off + fsz, 16)]
+                  strtab = next((v for t, v in tags if t == 5), None)
+                  def v2o(va):
+                      for typ, o, v, f in segs:
+                          if typ == 1 and v <= va < v + f:
+                              return o + (va - v)
+                      return va
+                  if strtab is not None:
+                      so = v2o(strtab)
+                      for tag, val in tags:
+                          if tag == 1:  # DT_NEEDED
+                              end = d.index(b'\0', so + val)
+                              needed.append(d[so + val:end].decode())
+              return interp, needed
+
+          shipped = {os.path.basename(p) for p in
+                     glob.glob('rootfs/usr/lib64/*') + glob.glob('rootfs/lib/*')}
+          print('shipped libraries:', sorted(shipped))
+          files = sorted(glob.glob('rootfs/usr/bin/*') +
+                         glob.glob('rootfs/usr/lib64/*') +
+                         glob.glob('rootfs/lib/*'))
+          failures = []
+          for path in files:
+              interp, needed = parse(path)
+              print(path, 'interp=', interp, 'needed=', needed)
+              for lib in needed:
+                  if lib not in shipped:
+                      failures.append('%s needs %s, not in slice' % (path, lib))
+              if '/usr/bin/' in path and interp != '/lib/ld-linux-aarch64.so.1':
+                  failures.append('%s PT_INTERP=%r' % (path, interp))
+          if failures:
+              print('DT_NEEDED closure FAILED:')
+              [print(' ', f) for f in failures]
+              sys.exit(1)
+          print('DT_NEEDED closure OK for', len(files), 'ELF files')
+          PYEOF
+
       - name: Verify guest ELF is static musl aarch64, no x18 use
         run: |
           file guest/guest.elf
@@ -53,10 +147,10 @@ jobs:
           mkdir -p build/LinuxPad.app
           xcrun --sdk iphoneos clang -arch arm64 \
             -miphoneos-version-min=17.0 -isysroot "$SDK" \
-            -O2 -Wall -Wextra -c app/loader.c -o build/loader.o
+            -O2 -Wall -Wextra -Werror -c app/loader.c -o build/loader.o
           xcrun --sdk iphoneos clang -arch arm64 \
             -miphoneos-version-min=17.0 -isysroot "$SDK" \
-            -O2 -Wall -Wextra -c guest/bench.c -o build/bench.o
+            -O2 -Wall -Wextra -Werror -c guest/bench.c -o build/bench.o
           xcrun --sdk iphoneos clang -arch arm64 \
             -miphoneos-version-min=17.0 -isysroot "$SDK" \
             -c app/shim_asm.S -o build/shim_asm.o
@@ -68,35 +162,69 @@ jobs:
             build/loader.o build/bench.o build/shim_asm.o \
             -o build/LinuxPad.app/LinuxPad
           cp app/Info.plist build/LinuxPad.app/Info.plist
+          cp THIRD-PARTY.md build/LinuxPad.app/THIRD-PARTY.md
           cp guest/guest.elf build/LinuxPad.app/guest.elf
           cp -R rootfs build/LinuxPad.app/rootfs
           test -f build/LinuxPad.app/rootfs/usr/bin/ls
           test -f build/LinuxPad.app/rootfs/lib/ld-linux-aarch64.so.1
+          test -f build/LinuxPad.app/THIRD-PARTY.md
           plutil -lint build/LinuxPad.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" \
             build/LinuxPad.app/Info.plist | grep -qx "com.user.linuxpad"
+          BUNDLE_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/LinuxPad.app/Info.plist)
+          if [ "$BUNDLE_VERSION" != "$VERSION" ]; then
+            echo "bundle version $BUNDLE_VERSION != derived $VERSION"; exit 1
+          fi
           file build/LinuxPad.app/LinuxPad
           file build/LinuxPad.app/LinuxPad | grep -q "arm64"
+          # Exactly two TXM protocol sites may exist in the app
+          # binary: prepare (x16=1) and detach (x16=0) in shim_asm.S.
+          # A third brk #0xf00d would be an unguarded debugger stop.
+          BRK_COUNT=$(otool -tv build/LinuxPad.app/LinuxPad | grep -c "brk #0xf00d" || true)
+          echo "brk #0xf00d sites in app binary: $BRK_COUNT"
+          if [ "$BRK_COUNT" != "2" ]; then
+            echo "expected exactly 2 brk #0xf00d sites, found $BRK_COUNT"
+            exit 1
+          fi
 
       - name: Ad-hoc sign with entitlements, package IPA
         run: |
           codesign --force --sign - \
             --entitlements app/LinuxPad.entitlements \
             build/LinuxPad.app
+          codesign --verify --deep --strict --verbose=2 build/LinuxPad.app
           codesign -dv build/LinuxPad.app 2>&1 | head -5
-          codesign -d --entitlements - build/LinuxPad.app > /tmp/ent.xml
+          codesign -d --entitlements :- build/LinuxPad.app > /tmp/ent.xml 2>/tmp/ent.err
           cat /tmp/ent.xml
-          grep -q "get-task-allow" /tmp/ent.xml
-          grep -q "com.apple.security.cs.allow-jit" /tmp/ent.xml
-          grep -q "increased-memory-limit" /tmp/ent.xml
-          echo "entitlements embedded: OK"
+          # Parse entitlement VALUES as a plist, not grep: a key
+          # present but false (or a comment mentioning it) must fail.
+          python3 - <<'PYEOF'
+          import plistlib, sys
+          raw = open('/tmp/ent.xml', 'rb').read()
+          start = raw.find(b'<?xml')
+          if start < 0:
+              print('no entitlement plist in codesign output'); sys.exit(1)
+          ent = plistlib.loads(raw[start:])
+          print('embedded entitlements:', ent)
+          for key in ('get-task-allow',
+                      'com.apple.security.cs.allow-jit',
+                      'com.apple.developer.kernel.increased-memory-limit'):
+              if ent.get(key) is not True:
+                  print('entitlement %s is %r, want True' % (key, ent.get(key)))
+                  sys.exit(1)
+          print('entitlements embedded: OK')
+          PYEOF
           mkdir -p build/Payload
           cp -R build/LinuxPad.app build/Payload/
-          cd build && zip -qry "LinuxPad v0.2.8.ipa" Payload
-          ls -lh "LinuxPad v0.2.8.ipa"
-          unzip -l "LinuxPad v0.2.8.ipa"
+          cd build && zip -qry "LinuxPad v$VERSION.ipa" Payload
+          ls -lh "LinuxPad v$VERSION.ipa"
+          unzip -l "LinuxPad v$VERSION.ipa"
+          shasum -a 256 "LinuxPad v$VERSION.ipa" | tee "LinuxPad v$VERSION.ipa.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: LinuxPad-v0.2.8-unsigned
-          path: build/LinuxPad v0.2.8.ipa
+          name: LinuxPad-v${{ env.VERSION }}-unsigned
+          if-no-files-found: error
+          path: |
+            build/LinuxPad v${{ env.VERSION }}.ipa
+            build/LinuxPad v${{ env.VERSION }}.ipa.sha256

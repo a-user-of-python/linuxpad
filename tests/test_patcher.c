@@ -14,7 +14,57 @@ static int failures = 0;
     else { printf("FAIL: %s\n", msg); failures++; } \
 } while (0)
 
+/* Count brk #imm words in the executable PT_LOAD segments of an ELF
+ * file (the segments the patcher scans). -1 if the file cannot be
+ * read/parsed. Used for exact per-library counts: a changed count
+ * means the shipped binary changed and trampoline sizing / the
+ * trap-patching audit must be re-done, not silently absorbed. */
+static int count_exec_brk(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return -1; }
+    unsigned char *elf = malloc((size_t)sz);
+    if (!elf || fread(elf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(elf); fclose(f); return -1;
+    }
+    fclose(f);
+    if (sz < 64 || memcmp(elf, "\x7f" "ELF", 4) != 0 || elf[4] != 2) {
+        free(elf); return -1;
+    }
+    uint64_t phoff; memcpy(&phoff, elf + 32, 8);
+    uint16_t phentsize, phnum;
+    memcpy(&phentsize, elf + 54, 2); memcpy(&phnum, elf + 56, 2);
+    int brk = 0;
+    for (int i = 0; i < phnum; i++) {
+        const unsigned char *ph = elf + phoff + (size_t)i * phentsize;
+        if (ph + 56 > elf + sz) { free(elf); return -1; }
+        uint32_t type, flags; memcpy(&type, ph, 4); memcpy(&flags, ph + 4, 4);
+        if (type == 1 && (flags & 1)) { /* PT_LOAD + PF_X */
+            uint64_t off, filesz;
+            memcpy(&off, ph + 8, 8); memcpy(&filesz, ph + 32, 8);
+            if (off + filesz > (uint64_t)sz) { free(elf); return -1; }
+            for (uint64_t j = 0; j + 4 <= filesz; j += 4) {
+                uint32_t w; memcpy(&w, elf + off + j, 4);
+                if (lp_is_brk(w)) brk++;
+            }
+        }
+    }
+    free(elf);
+    return brk;
+}
+
 int main(int argc, char **argv) {
+    /* Both paths are required: without them the guest-ELF and rootfs
+     * checks were silently skipped and the run still printed
+     * ALL PASS (v0.2.8 harness bug). Fail loudly instead. */
+    if (argc < 3) {
+        printf("FAIL: usage: test_patcher path/to/guest.elf path/to/rootfs\n");
+        return 1;
+    }
+    /* Line-buffered: if a shim bug crashes the host process, the
+     * checks that already ran must still be visible in CI logs. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
     /* Branch encoding */
     CHECK(lp_encode_b(0x1000, 0x1000) == 0x14000000u, "b +0 encoding");
     CHECK(lp_encode_b(0x1000, 0x1004) == 0x14000001u, "b +4 encoding");
@@ -256,7 +306,7 @@ int main(int argc, char **argv) {
     /* Gate 2: VFS translation + normalization (rootfs passed as argv[2],
      * or a synthetic root when absent). */
     {
-        const char *root = argc > 2 ? argv[2] : "rootfs";
+        const char *root = argv[2]; /* required, checked at entry */
         lp_vfs_set_root(root);
         char out[1200], norm[1024];
         CHECK(lp_vfs_normalize("/usr/../etc/os-release", norm, sizeof norm) == 0 &&
@@ -534,9 +584,22 @@ int main(int argc, char **argv) {
               "shim futex WAIT mismatch -> -EAGAIN");
         CHECK(lp_shim((long)(uintptr_t)&futex_word, 1, 1, 0, 0, 0, 98) == 0,
               "shim futex WAKE -> 0");
-        /* v0.2.4 hang-semantics regressions */
-        CHECK(lp_shim((long)(uintptr_t)&futex_word, 9, 5, 0, 0, 0, 98) == -110,
-              "shim futex WAIT_BITSET match -> -ETIMEDOUT (not ENOSYS/hang)");
+        /* v0.2.4 hang-semantics regressions. A matching untimed
+         * WAIT in the single-threaded model must neither hang nor
+         * return instantly (instant -ETIMEDOUT/-EAGAIN turns glibc
+         * retry loops into a hot spin): it sleeps boundedly, then
+         * reports -EAGAIN/-ETIMEDOUT so the caller retries slowly. */
+        {
+            struct timespec ft0, ft1;
+            clock_gettime(CLOCK_MONOTONIC, &ft0);
+            long fr = lp_shim((long)(uintptr_t)&futex_word, 9, 5,
+                              0, 0, 0, 98);
+            clock_gettime(CLOCK_MONOTONIC, &ft1);
+            double fdt = (ft1.tv_sec - ft0.tv_sec) +
+                         (ft1.tv_nsec - ft0.tv_nsec) / 1e9;
+            CHECK((fr == -11 || fr == -110) && fdt >= 0.005 && fdt < 3.0,
+                  "shim futex WAIT_BITSET match sleeps boundedly, no spin/hang");
+        }
         CHECK(lp_shim((long)(uintptr_t)&futex_word, 10, 1, 0, 0, 0, 98) == 0,
               "shim futex WAKE_BITSET -> 0");
         CHECK(lp_watchdog_seconds() == 10, "watchdog is 10s per command");
@@ -623,17 +686,73 @@ int main(int argc, char **argv) {
     CHECK(!lp_is_brk(0xd65f03c0u), "ret is not brk");
     CHECK(!lp_is_brk(0x91000000u), "add is not brk");
     {
+        /* Decode the stub independently -- do NOT rebuild the expected
+         * words with the builder's own formula. The v0.2.8 test did
+         * exactly that (0xd2820008 | 9998<<5) and so ratified a movz
+         * whose imm16 field actually decodes to 14094, not 9998, and
+         * never checked where the ldr literals point (the x0 literal
+         * load targeted +20, not the site literal at +24). Here every
+         * field is extracted from the emitted words: movz imm16 must
+         * be 9998, each ldr-literal target (pc + sign-extended
+         * imm19*4) must land 8-aligned inside the stub on the literal
+         * it is supposed to load, and the final branch must go
+         * through the register loaded with the shim address. */
         unsigned char stub[64]; memset(stub, 0, sizeof stub);
-        int used = lp_build_trap_trampoline(stub, 0x1122334455667788ull,
-                                            0x99aabbccddeeff00ull);
-        uint32_t w0, w3; uint64_t site, shim;
-        memcpy(&w0, stub, 4); memcpy(&w3, stub + 12, 4);
-        memcpy(&site, stub + 24, 8); memcpy(&shim, stub + 32, 8);
+        const uint64_t site = 0x1122334455667788ull;
+        const uint64_t shim = 0x99aabbccddeeff00ull;
+        int used = lp_build_trap_trampoline(stub, site, shim);
         CHECK(used == (int)LP_TRAP_TRAMP_SZ, "trap trampoline size");
-        CHECK(w0 == (0xd2820008u | (9998u << 5)), "trap trampoline mov x8,#9998");
-        CHECK(w3 == 0xd61f0200u, "trap trampoline br x16");
-        CHECK(site == 0x1122334455667788ull && shim == 0x99aabbccddeeff00ull,
-              "trap trampoline literals");
+        int movz_x8_9998 = 0, ldr_x0_site = 0, ldr_shim_reg = -1;
+        int ldr_x17_ok = 1, all_ldr_targets_ok = 1, br_to_shim = 0;
+        for (int off = 0; off + 4 <= used; off += 4) {
+            uint32_t w; memcpy(&w, stub + off, 4);
+            if ((w & 0xff800000u) == 0xd2800000u) { /* movz (64-bit) */
+                unsigned hw = (w >> 21) & 3u;
+                unsigned imm16 = (w >> 5) & 0xffffu;
+                unsigned rd = w & 31u;
+                if (rd == 8 && hw == 0 && imm16 == 9998u)
+                    movz_x8_9998 = 1;
+            }
+            if ((w & 0xff000000u) == 0x58000000u) { /* ldr Xt, literal */
+                int32_t imm19 = (int32_t)((w >> 5) & 0x7ffffu);
+                if (imm19 & 0x40000) imm19 -= 0x80000;
+                long target = (long)off + (long)imm19 * 4;
+                unsigned rt = w & 31u;
+                uint64_t lit = 0;
+                if (target < 0 || target + 8 > used || (target & 7) != 0) {
+                    all_ldr_targets_ok = 0;
+                    continue;
+                }
+                memcpy(&lit, stub + target, 8);
+                if (rt == 0 && lit == site) ldr_x0_site = 1;
+                if (lit == shim) ldr_shim_reg = (int)rt;
+                /* If the layout loads x17 (the shim entry's return
+                 * register), it must be the instruction after the
+                 * patched brk, never the brk site itself. */
+                if (rt == 17 && lit != site + 4) ldr_x17_ok = 0;
+                /* x1 may carry the original brk instruction word
+                 * (shim a1); any other literal must be site, ret,
+                 * or shim -- never garbage or a misaligned slice. */
+                if (lit != site && lit != shim && lit != site + 4 &&
+                    !(rt == 1 && lit <= 0xffffffffull &&
+                      lp_is_brk((uint32_t)lit)))
+                    all_ldr_targets_ok = 0;
+            }
+            if ((w & 0xfffffc1fu) == 0xd61f0000u && ldr_shim_reg >= 0 &&
+                (int)((w >> 5) & 31u) == ldr_shim_reg)
+                br_to_shim = 1; /* br Xn, Xn loaded with shim addr */
+        }
+        CHECK(movz_x8_9998,
+              "trap trampoline movz x8 imm16 decodes to 9998");
+        CHECK(ldr_x0_site,
+              "trap trampoline ldr x0 literal target holds site VA");
+        CHECK(ldr_shim_reg >= 0,
+              "trap trampoline ldr literal target holds shim addr");
+        CHECK(all_ldr_targets_ok,
+              "trap trampoline every ldr literal lands 8-aligned in-stub");
+        CHECK(ldr_x17_ok,
+              "trap trampoline x17 literal (if any) is site+4");
+        CHECK(br_to_shim, "trap trampoline branches via shim register");
     }
     CHECK(!lp_run_timed_out(1.0, 100, 100), "spin guard: normal run ok");
     CHECK(lp_run_timed_out(11.0, 0, 0), "spin guard: wall time");
@@ -643,6 +762,266 @@ int main(int argc, char **argv) {
         char st[512]; lp_guest_status(st, sizeof st);
         CHECK(strstr(st, "phase=") && strstr(st, "syscalls="),
               "live guest status string");
+    }
+    /* v0.2.9 audit regressions, all through the public lp_shim
+     * dispatch (host-testable). Each asserts the Linux semantics a
+     * guest program relies on, not the shim's current behaviour:
+     * statx AT_EMPTY_PATH on a directory fd, dirfd-relative paths,
+     * dup/dup3 refcounting, prlimit64 argument order, futex flag
+     * variants, and the statx struct layout. Linux numbers/flags:
+     * openat 56, close 57, read 63, dup 23, dup3 24,
+     * faccessat 48, newfstatat 79, fstat 80, futex 98,
+     * getrlimit 163, prlimit64 261, statx 291; AT_FDCWD -100,
+     * AT_EMPTY_PATH 0x1000, O_DIRECTORY 0x10000. */
+    {
+        lp_vfs_set_root(argv[2]);
+        unsigned char sx[256];
+        uint16_t sx_mode; uint32_t sx_mask, sx_uid, sx_gid;
+        uint64_t sx_size; int64_t sx_mtime, sx_ctime, sx_atime;
+
+        /* Exact brk counts in executable segments of every shipped
+         * binary (verified by hand against the committed rootfs):
+         * libc 13 + ld.so 4 are the glibc trap sites the v0.2.8
+         * patcher must catch; everything else must stay 0, and the
+         * musl guest carries 27 brk #1000 abort sites. */
+        {
+            char p[1200];
+            snprintf(p, sizeof p, "%s/usr/lib64/libc.so.6", argv[2]);
+            CHECK(count_exec_brk(p) == 13, "libc exec-segment brk count == 13");
+            snprintf(p, sizeof p, "%s/lib/ld-linux-aarch64.so.1", argv[2]);
+            CHECK(count_exec_brk(p) == 4, "ld.so exec-segment brk count == 4");
+            const char *zero_brk[] = {
+                "usr/lib64/libselinux.so.1", "usr/lib64/libcap.so.2",
+                "usr/lib64/libpcre2-8.so.0", "usr/lib64/libnss_files.so.2",
+                "usr/bin/ls", "usr/bin/cat", "usr/bin/echo",
+                "usr/bin/uname", "usr/bin/env", "usr/bin/id",
+                "usr/bin/wc", "usr/bin/head", "usr/bin/sort",
+                "usr/bin/pwd", "usr/bin/true",
+            };
+            int zero_ok = 1;
+            for (size_t i = 0; i < sizeof zero_brk / sizeof zero_brk[0]; i++) {
+                snprintf(p, sizeof p, "%s/%s", argv[2], zero_brk[i]);
+                if (count_exec_brk(p) != 0) {
+                    printf("info: %s brk count = %d, want 0\n",
+                           zero_brk[i], count_exec_brk(p));
+                    zero_ok = 0;
+                }
+            }
+            CHECK(zero_ok, "other shipped libs/coreutils brk count == 0");
+            CHECK(count_exec_brk(argv[1]) == 27,
+                  "guest.elf exec-segment brk count == 27");
+        }
+
+        /* statx layout: struct statx field offsets are ABI --
+         * mask@0 blksize@4 attributes@8 nlink@16 uid@20 gid@24
+         * mode@28(u16) ino@32 size@40 blocks@48
+         * attributes_mask@56 atime@64 btime@80 ctime@96 mtime@112
+         * (each timestamp sec@+0 nsec@+8) rdev_major@128. In
+         * particular mtime lives at 112, not 80 (btime) or 96. */
+        memset(sx, 0xa5, sizeof sx);
+        long sr = lp_shim(-100, (long)(uintptr_t)"/etc/os-release",
+                          0, 0x7ff, (long)(uintptr_t)sx, 0, 291);
+        CHECK(sr == 0, "statx /etc/os-release succeeds");
+        memcpy(&sx_mask, sx + 0, 4);
+        memcpy(&sx_uid, sx + 20, 4); memcpy(&sx_gid, sx + 24, 4);
+        memcpy(&sx_mode, sx + 28, 2);
+        memcpy(&sx_size, sx + 40, 8);
+        memcpy(&sx_atime, sx + 64, 8);
+        memcpy(&sx_ctime, sx + 96, 8);
+        memcpy(&sx_mtime, sx + 112, 8);
+        CHECK((sx_mask & 0x40u) != 0, "statx mask advertises STATX_MTIME");
+        CHECK((sx_mode & 0xf000u) == 0x8000u,
+              "statx mode@28 is regular file");
+        CHECK(sx_uid == 1000 && sx_gid == 1000,
+              "statx uid/gid@20/24 are 1000/1000");
+        {
+            char p[1200];
+            snprintf(p, sizeof p, "%s/etc/os-release", argv[2]);
+            FILE *f = fopen(p, "rb");
+            long host_sz = -1;
+            if (f) { fseek(f, 0, SEEK_END); host_sz = ftell(f); fclose(f); }
+            CHECK(host_sz > 0 && sx_size == (uint64_t)host_sz,
+                  "statx size@40 matches host file size");
+        }
+        CHECK(sx_atime > 0 && sx_ctime > 0 && sx_mtime > 0,
+              "statx atime@64/ctime@96/mtime@112 all populated");
+        CHECK(lp_shim(-100, (long)(uintptr_t)"/no/such/file",
+                      0, 0x7ff, (long)(uintptr_t)sx, 0, 291) == -2,
+              "statx missing path -> -ENOENT");
+
+        /* dirfd-relative resolution + statx AT_EMPTY_PATH on a
+         * directory (ls stats its operand this way; v0.2.8 returned
+         * -EBADF for dir fds and -ENOSYS for any real dirfd). */
+        long dfd = lp_shim(-100, (long)(uintptr_t)"/usr",
+                           0x10000 /* O_DIRECTORY */, 0, 0, 0, 56);
+        CHECK(dfd >= 3, "openat /usr O_DIRECTORY");
+        if (dfd >= 3) {
+            memset(sx, 0, sizeof sx);
+            CHECK(lp_shim(dfd, (long)(uintptr_t)"", 0x1000, 0x7ff,
+                          (long)(uintptr_t)sx, 0, 291) == 0,
+                  "statx(dirfd, \"\", AT_EMPTY_PATH) succeeds");
+            memcpy(&sx_mode, sx + 28, 2);
+            CHECK((sx_mode & 0xf000u) == 0x4000u,
+                  "statx AT_EMPTY_PATH on dir reports S_IFDIR");
+            memset(sx, 0, sizeof sx);
+            CHECK(lp_shim(dfd, (long)(uintptr_t)"bin/ls", 0, 0x7ff,
+                          (long)(uintptr_t)sx, 0, 291) == 0,
+                  "statx dirfd-relative bin/ls succeeds");
+            memcpy(&sx_mode, sx + 28, 2);
+            CHECK((sx_mode & 0xf000u) == 0x8000u,
+                  "statx dirfd-relative bin/ls is regular file");
+            unsigned char st[128]; uint32_t st_mode;
+            memset(st, 0, sizeof st);
+            CHECK(lp_shim(dfd, (long)(uintptr_t)"bin",
+                          (long)(uintptr_t)st, 0, 0, 0, 79) == 0,
+                  "newfstatat dirfd-relative bin succeeds");
+            memcpy(&st_mode, st + 16, 4);
+            CHECK((st_mode & 0xf000u) == 0x4000u,
+                  "newfstatat dirfd-relative bin is directory");
+            CHECK(lp_shim(dfd, (long)(uintptr_t)"bin/ls", 0, 0, 0, 0,
+                          48) == 0,
+                  "faccessat dirfd-relative bin/ls succeeds");
+            CHECK(lp_shim(dfd, (long)(uintptr_t)"no/such", 0, 0, 0, 0,
+                          48) == -2,
+                  "faccessat dirfd-relative missing -> -ENOENT");
+            long lfd = lp_shim(dfd, (long)(uintptr_t)"bin/ls",
+                               0, 0, 0, 0, 56);
+            CHECK(lfd >= 3, "openat dirfd-relative bin/ls succeeds");
+            if (lfd >= 3) {
+                CHECK(lp_shim(lfd, (long)(uintptr_t)"x", 0, 0, 0, 0,
+                              56) == -20,
+                      "openat under a file fd -> -ENOTDIR");
+                lp_shim(lfd, 0, 0, 0, 0, 0, 57);
+            }
+            long afd = lp_shim(dfd, (long)(uintptr_t)"/etc/os-release",
+                               0, 0, 0, 0, 56);
+            CHECK(afd >= 3, "openat absolute path ignores dirfd");
+            if (afd >= 3) lp_shim(afd, 0, 0, 0, 0, 0, 57);
+            lp_shim(dfd, 0, 0, 0, 0, 0, 57);
+        }
+        CHECK(lp_shim(9999, (long)(uintptr_t)"bin", 0, 0, 0, 0, 56) == -9,
+              "openat bad dirfd -> -EBADF (not -ENOSYS)");
+        CHECK(lp_shim(9999, (long)(uintptr_t)"", 0x1000, 0x7ff,
+                      (long)(uintptr_t)sx, 0, 291) == -9,
+              "statx AT_EMPTY_PATH bad fd -> -EBADF");
+
+        /* dup/dup3 refcounting: the duplicate shares the open file
+         * description (shared offset), closing one side must not
+         * kill the other, and a closed fd is gone (-EBADF on reuse
+         * and on double-close). */
+        long f1 = lp_shim(-100, (long)(uintptr_t)"/etc/os-release",
+                          0, 0, 0, 0, 56);
+        CHECK(f1 >= 3, "openat /etc/os-release for dup test");
+        if (f1 >= 3) {
+            char buf[8] = {0};
+            long n1 = lp_shim(f1, (long)(uintptr_t)buf, 4, 0, 0, 0, 63);
+            long f2 = lp_shim(f1, 0, 0, 0, 0, 0, 23); /* dup */
+            CHECK(n1 == 4 && f2 >= 3 && f2 != f1, "dup allocates new fd");
+            if (f2 >= 3) {
+                char buf2[8] = {0};
+                long n2 = lp_shim(f2, (long)(uintptr_t)buf2, 4,
+                                  0, 0, 0, 63);
+                CHECK(n2 == 4 && memcmp(buf, buf2, 4) != 0,
+                      "dup shares file offset (second read advances)");
+                CHECK(lp_shim(f1, 0, 0, 0, 0, 0, 57) == 0,
+                      "close original after dup");
+                char buf3[8] = {0};
+                CHECK(lp_shim(f2, (long)(uintptr_t)buf3, 4,
+                              0, 0, 0, 63) > 0,
+                      "dup fd still readable after original closed");
+                CHECK(lp_shim(f1, (long)(uintptr_t)buf3, 1,
+                              0, 0, 0, 63) == -9,
+                      "closed original fd -> -EBADF on read");
+                CHECK(lp_shim(f2, 0, 0, 0, 0, 0, 57) == 0,
+                      "close dup fd");
+                CHECK(lp_shim(f2, 0, 0, 0, 0, 0, 57) == -9,
+                      "double-close dup fd -> -EBADF");
+                CHECK(lp_shim(f2, (long)(uintptr_t)buf3, 1,
+                              0, 0, 0, 63) == -9,
+                      "read after both closes -> -EBADF");
+            } else {
+                lp_shim(f1, 0, 0, 0, 0, 0, 57);
+            }
+            /* dup3 onto itself is a no-op returning the same fd,
+             * and must not inflate the refcount. */
+            long f3 = lp_shim(-100, (long)(uintptr_t)"/etc/os-release",
+                              0, 0, 0, 0, 56);
+            if (f3 >= 3) {
+                CHECK(lp_shim(f3, f3, 0, 0, 0, 0, 24) == f3,
+                      "dup3(fd, fd) returns fd");
+                CHECK(lp_shim(f3, 0, 0, 0, 0, 0, 57) == 0,
+                      "close after dup3 self");
+                CHECK(lp_shim(f3, 0, 0, 0, 0, 0, 57) == -9,
+                      "dup3 self did not inflate refcount");
+            }
+            CHECK(lp_shim(9999, 0, 0, 0, 0, 0, 23) == -9,
+                  "dup bad fd -> -EBADF");
+        }
+
+        /* prlimit64(pid, resource, new, old): resource is a1, not
+         * a0 (v0.2.8 read the pid as the resource and always
+         * reported unlimited). RLIMIT_STACK=3, RLIMIT_NOFILE=7. */
+        {
+            uint64_t lim[2] = {0, 0};
+            CHECK(lp_shim(0, 7, 0, (long)(uintptr_t)lim, 0, 0, 261) == 0 &&
+                  lim[0] == 1024 && lim[1] == 4096,
+                  "prlimit64 NOFILE reports 1024/4096");
+            lim[0] = lim[1] = 0;
+            CHECK(lp_shim(0, 3, 0, (long)(uintptr_t)lim, 0, 0, 261) == 0 &&
+                  lim[0] == (8ull << 20),
+                  "prlimit64 STACK reports 8MB soft limit");
+            lim[0] = lim[1] = 0;
+            CHECK(lp_shim(7, (long)(uintptr_t)lim, 0, 0, 0, 0, 163) == 0 &&
+                  lim[0] == 1024 && lim[1] == 4096,
+                  "getrlimit NOFILE reports 1024/4096");
+            CHECK(lp_shim(0, 99, 0, (long)(uintptr_t)lim, 0, 0, 261) == -22,
+                  "prlimit64 invalid resource -> -EINVAL");
+        }
+
+        /* futex flag variants: FUTEX_PRIVATE_FLAG (128) and
+         * FUTEX_CLOCK_REALTIME (256) must not change the base op;
+         * CMP_REQUEUE with a mismatched compare value is -EAGAIN;
+         * a NULL futex word is -EFAULT, never a host crash. */
+        {
+            static uint32_t word = 5, word2 = 0;
+            CHECK(lp_shim((long)(uintptr_t)&word, 128 /* WAIT_PRIVATE */,
+                          7, 0, 0, 0, 98) == -11,
+                  "futex WAIT_PRIVATE mismatch -> -EAGAIN");
+            {
+                struct timespec ft0, ft1;
+                clock_gettime(CLOCK_MONOTONIC, &ft0);
+                long fr = lp_shim((long)(uintptr_t)&word, 128, 5,
+                                  0, 0, 0, 98);
+                clock_gettime(CLOCK_MONOTONIC, &ft1);
+                double fdt = (ft1.tv_sec - ft0.tv_sec) +
+                             (ft1.tv_nsec - ft0.tv_nsec) / 1e9;
+                CHECK((fr == -11 || fr == -110) && fdt >= 0.005 &&
+                      fdt < 3.0,
+                      "futex WAIT_PRIVATE match sleeps boundedly, no spin/hang");
+            }
+            CHECK(lp_shim((long)(uintptr_t)&word, 137 /* WAIT_BITSET_PRIVATE */,
+                          7, 0, 0, ~0L, 98) == -11,
+                  "futex WAIT_BITSET_PRIVATE mismatch -> -EAGAIN");
+            CHECK(lp_shim((long)(uintptr_t)&word, 129 /* WAKE_PRIVATE */,
+                          1, 0, 0, 0, 98) == 0,
+                  "futex WAKE_PRIVATE -> 0");
+            CHECK(lp_shim((long)(uintptr_t)&word, 4 /* CMP_REQUEUE */,
+                          1, 0, (long)(uintptr_t)&word2, 7, 98) == -11,
+                  "futex CMP_REQUEUE compare mismatch -> -EAGAIN");
+            CHECK(lp_shim((long)(uintptr_t)&word, 4, 1, 0,
+                          (long)(uintptr_t)&word2, 5, 98) >= 0,
+                  "futex CMP_REQUEUE compare match -> >=0");
+        }
+        /* NOTE: host signal-mask unblocking (watchdog SIGALRM et al.
+         * on the guest thread) lives in a static loader helper that
+         * loader.h does not expose, so it cannot be host-tested
+         * here; it is covered only by the device retest. */
+        /* Last on purpose: a NULL futex word is -EFAULT in Linux;
+         * if the shim dereferences it instead, the host crash must
+         * not mask every check above. */
+        fflush(stdout);
+        CHECK(lp_shim(0, 0, 0, 0, 0, 0, 98) == -14,
+              "futex WAIT NULL word -> -EFAULT");
     }
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
